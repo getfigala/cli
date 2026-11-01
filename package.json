@@ -1,0 +1,30 @@
+{
+  "name": "figala",
+  "version": "0.1.0",
+  "description": "Command line tool for Figala, a European app platform. This early version generates and checks project configuration.",
+  "keywords": ["figala", "deploy", "paas", "cli", "figala.toml"],
+  "license": "MIT",
+  "author": "Figala",
+  "homepage": "https://github.com/getfigala/cli#readme",
+  "bugs": "https://github.com/getfigala/cli/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/getfigala/cli.git"
+  },
+  "type": "module",
+  "bin": {
+    "figala": "bin/figala.js"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
