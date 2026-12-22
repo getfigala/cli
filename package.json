@@ -1,6 +1,6 @@
 {
   "name": "figala",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Command line tool and MCP server for Figala, the European app platform: deploy apps with databases and domains, read logs, roll back. Works without prompts for AI agents and CI.",
   "keywords": [
     "figala",

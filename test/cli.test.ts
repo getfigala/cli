@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { sinceToIso } from "../src/commands/logs.ts";
 import { listFiles } from "../src/pack.ts";
 import { API, fakeApi, folders, type Handler, json, runIn, sse } from "./helpers.ts";
+const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 
 let cfg: string;
 let dir: string;
@@ -54,7 +55,7 @@ describe("deploy before sign-in (sandbox)", () => {
     expect(r.out.next_step).toMatch(/figala claim/);
     const create = api.of("POST", "/v1/sandbox/deployments")[0]!;
     expect(create.auth).toBeNull();
-    expect(create.body).toMatchObject({ client_id: "figala-cli", cli_version: "0.2.0" });
+    expect(create.body).toMatchObject({ client_id: "figala-cli", cli_version: VERSION });
     const up = api.of("POST", "/v1/services/svc_1/uploads")[0]!;
     expect(up.auth).toBe("Bearer fsb_testtoken");
     expect(up.type).toBe("application/gzip");
@@ -367,7 +368,7 @@ describe("packing and the rest", () => {
   });
 
   it("the version, and help as JSON for agents", async () => {
-    expect((await run(["--version", "--json"], fakeApi({}))).out).toEqual({ version: "0.2.0" });
+    expect((await run(["--version", "--json"], fakeApi({}))).out).toEqual({ version: VERSION });
     const h = await run(["help", "--json"], fakeApi({}));
     expect(h.out.commands.map((c: { name: string }) => c.name)).toContain("deploy");
     expect(h.out.exit_codes["3"]).toMatch(/sign-in/);

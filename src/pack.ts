@@ -5,10 +5,11 @@
 // - Symbolic links are never followed or packed (reported instead), so nothing outside the folder can get in.
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, posix } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, posix, resolve } from "node:path";
 import ignore, { type Ignore } from "ignore";
 import { create } from "tar";
+import { isInside } from "./config.ts";
 import { CliError, EXIT } from "./output.ts";
 
 export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
@@ -53,8 +54,12 @@ export function listFiles(root: string): { files: string[]; skipped: Packed["ski
   return { files, skipped };
 }
 
-export async function packFolder(root: string, max = MAX_UPLOAD_BYTES): Promise<Packed> {
+export async function packFolder(root: string, max = MAX_UPLOAD_BYTES, home = homedir()): Promise<Packed> {
   if (!statSync(root).isDirectory()) throw new CliError(`not a folder: ${root}`, EXIT.usage);
+  // Never the home folder or a folder above it: it holds keys, shell history and other projects (0.2.0, 12-22).
+  if (isInside(resolve(root), resolve(home))) {
+    throw new CliError(`refusing to upload ${resolve(root)}: it is your home folder or contains it; run the command in the app's own folder`, EXIT.usage);
+  }
   const { files, skipped } = listFiles(root);
   if (!files.length) throw new CliError("nothing to upload: the folder is empty after the ignore rules", EXIT.usage);
   const dir = mkdtempSync(join(tmpdir(), "figala-"));

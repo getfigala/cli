@@ -9,7 +9,7 @@
 //   .figala/sandbox.json (a deployment made before sign-in: its token lives one hour). .figala/ gets its own .gitignore.
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 export const DEFAULT_API = "https://api.figala.dev";
 
@@ -99,15 +99,32 @@ export function credentialStore(api: string, env: NodeJS.ProcessEnv = process.en
 
 // --- the project folder ------------------------------------------------------------------------------------------
 
-/** The project root: the nearest folder upwards with figala.toml, .figala/ or .git; else the start folder. */
-export function projectRoot(start = process.cwd()): string {
-  let d = resolve(start);
+/**
+ * The project root: the nearest folder upwards with figala.toml, .git, or a .figala/ that holds a project link or a
+ * sandbox; else the start folder. The search never reaches the home folder or above it: install.sh puts the binary in
+ * ~/.figala/bin, and some people keep their home in git, so `figala deploy` in ~/code/app would otherwise pack the whole
+ * home (0.2.0, found 12-22 on a clean machine: 48 files instead of 2).
+ */
+export function projectRoot(start = process.cwd(), home = homedir()): string {
+  const from = resolve(start);
+  const homeDir = resolve(home);
+  let d = from;
   for (;;) {
-    if (existsSync(join(d, "figala.toml")) || existsSync(join(d, ".figala")) || existsSync(join(d, ".git"))) return d;
+    // The home folder and the folders above it are never a project root found by walking up.
+    if (d !== from && isInside(d, homeDir)) return from;
+    const fd = join(d, ".figala");
+    if (existsSync(join(d, "figala.toml")) || existsSync(join(d, ".git"))
+      || existsSync(join(fd, "project.json")) || existsSync(join(fd, "sandbox.json"))) return d;
     const up = dirname(d);
-    if (up === d) return resolve(start);
+    if (up === d) return from;
     d = up;
   }
+}
+
+/** Is `child` the same as `parent` or inside it? */
+export function isInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
 export interface ProjectLink { project_id: string; org_id?: string; service_id?: string; api?: string }
