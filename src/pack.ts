@@ -1,0 +1,73 @@
+// Packing a folder for upload (`figala deploy`): a tar.gz in a temporary file, at most 100 MB.
+//
+// - Left out: what .gitignore files (the root's and nested ones) and .figalaignore exclude, and always .git, node_modules,
+//   .figala and every .env* file (the platform's variables replace them; a .env never leaves the machine).
+// - Symbolic links are never followed or packed (reported instead), so nothing outside the folder can get in.
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, posix } from "node:path";
+import ignore, { type Ignore } from "ignore";
+import { create } from "tar";
+import { CliError, EXIT } from "./output.ts";
+
+export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const ALWAYS_DIRS = new Set([".git", "node_modules", ".figala"]);
+const isEnvFile = (name: string) => name === ".env" || name.startsWith(".env.");
+
+export interface Packed { file: string; dir: string; bytes: number; sha256: string; files: number; skipped: { env: string[]; symlinks: string[]; ignored: number } }
+
+interface Rules { base: string; ig: Ignore }
+
+/** The files to pack, as POSIX paths relative to the root. */
+export function listFiles(root: string): { files: string[]; skipped: Packed["skipped"] } {
+  const files: string[] = [];
+  const skipped = { env: [] as string[], symlinks: [] as string[], ignored: 0 };
+  const rootRules: Rules[] = [];
+  const fi = join(root, ".figalaignore");
+  if (existsSync(fi)) rootRules.push({ base: "", ig: ignore().add(readFileSync(fi, "utf8")) });
+  const ignored = (rules: Rules[], rel: string, dir: boolean) => rules.some((r) => {
+    const sub = r.base ? posix.relative(r.base, rel) : rel;
+    return !sub.startsWith("..") && sub !== "" && r.ig.ignores(dir ? `${sub}/` : sub);
+  });
+  const walk = (relDir: string, parentRules: Rules[]) => {
+    const abs = join(root, relDir);
+    const rules = [...parentRules];
+    const gi = join(abs, ".gitignore");
+    if (existsSync(gi)) rules.push({ base: relDir, ig: ignore().add(readFileSync(gi, "utf8")) });
+    for (const e of readdirSync(abs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const rel = relDir ? `${relDir}/${e.name}` : e.name;
+      if (e.isSymbolicLink()) { skipped.symlinks.push(rel); continue; }
+      if (e.isDirectory()) {
+        if (ALWAYS_DIRS.has(e.name)) continue;
+        if (ignored(rules, rel, true)) { skipped.ignored++; continue; }
+        walk(rel, rules);
+      } else if (e.isFile()) {
+        if (isEnvFile(e.name)) { skipped.env.push(rel); continue; }
+        if (ignored(rules, rel, false)) { skipped.ignored++; continue; }
+        files.push(rel);
+      }
+    }
+  };
+  walk("", rootRules);
+  return { files, skipped };
+}
+
+export async function packFolder(root: string, max = MAX_UPLOAD_BYTES): Promise<Packed> {
+  if (!statSync(root).isDirectory()) throw new CliError(`not a folder: ${root}`, EXIT.usage);
+  const { files, skipped } = listFiles(root);
+  if (!files.length) throw new CliError("nothing to upload: the folder is empty after the ignore rules", EXIT.usage);
+  const dir = mkdtempSync(join(tmpdir(), "figala-"));
+  const file = join(dir, "source.tar.gz");
+  // Every path is re-checked on the disk: a file swapped for a link after listing is left out.
+  const safe = files.filter((f) => !lstatSync(join(root, f)).isSymbolicLink());
+  await create({ gzip: true, cwd: root, file, portable: true, follow: false, noDirRecurse: true }, safe);
+  const bytes = statSync(file).size;
+  if (bytes > max) {
+    rmSync(dir, { recursive: true, force: true });
+    throw new CliError(`the packed folder is ${(bytes / 1024 / 1024).toFixed(1)} MB, more than ${max / 1024 / 1024} MB; exclude build output and large files in .figalaignore`, EXIT.usage);
+  }
+  const h = createHash("sha256");
+  for await (const c of createReadStream(file)) h.update(c as Buffer);
+  return { file, dir, bytes, sha256: h.digest("hex"), files: safe.length, skipped };
+}

@@ -1,0 +1,36 @@
+# getfigala/cli: when a release is published (by hand), the Homebrew formula in getfigala/homebrew-tap follows it.
+# TAP_DEPLOY_KEY: the private half of an SSH deploy key with write access on getfigala/homebrew-tap only (no personal token).
+name: tap
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  formula:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: The formula from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern figala.rb --dir .
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: getfigala/homebrew-tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+          path: tap
+      - name: Commit and push
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -eu
+          mkdir -p tap/Formula
+          cp figala.rb tap/Formula/figala.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/figala.rb
+          git diff --cached --quiet && exit 0
+          git commit -m "figala ${TAG#v}"
+          git push

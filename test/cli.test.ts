@@ -1,0 +1,375 @@
+// The CLI against a fake API (a fetch function with routes): exit codes, JSON output, the sandbox path, the signed-in
+// path with project creation, a failed deployment with its explanation, the device login for agents, logs, packing.
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import { list } from "tar";
+import { beforeEach, describe, expect, it } from "vitest";
+import { sinceToIso } from "../src/commands/logs.ts";
+import { listFiles } from "../src/pack.ts";
+import { API, fakeApi, folders, type Handler, json, runIn, sse } from "./helpers.ts";
+
+let cfg: string;
+let dir: string;
+beforeEach(() => { ({ cfg, dir } = folders()); });
+const run = (args: string[], api: ReturnType<typeof fakeApi>, env: Record<string, string> = {}, more: Parameters<typeof runIn>[5] = {}) =>
+  runIn({ cfg, dir }, args, api, env, undefined, more);
+
+async function tarEntries(buf: Buffer) {
+  const names: string[] = [];
+  await new Promise<void>((ok, bad) => {
+    const p = list({ onReadEntry: (e) => { names.push(e.path); } });
+    p.on("end", () => ok()).on("error", bad);
+    Readable.from([buf]).pipe(p as unknown as NodeJS.WritableStream);
+  });
+  return names.sort();
+}
+
+/** A deployment that goes building → live (or failed) over the polls. */
+function deploymentRoute(final: "live" | "failed", extra: Record<string, unknown> = {}) {
+  let n = 0;
+  return () => {
+    n++;
+    const status = n < 2 ? "building" : final;
+    return json({ data: { id: "dep_1", build_id: "bld_1", status, reason: status === "failed" ? "deploy.crash_loop: the app exits right after start" : null,
+      failure: status === "failed" ? { code: "deploy.crash_loop", message: "the app exits right after start" } : null, ...extra } });
+  };
+}
+
+const sandboxRoutes = (): Record<string, Handler> => ({
+  "POST /v1/sandbox/deployments": () => json({ data: { id: "sbx_1", agent_token: "fsb_testtoken", project_id: "prj_1", service_id: "svc_1", environment_id: "env_1",
+    url: "https://quiet-fox-1234.figala.app", expires_at: new Date(Date.now() + 3600_000).toISOString() } }, 201),
+  "GET /v1/sandbox/deployments/sbx_1": () => json({ data: { id: "sbx_1", status: "active" } }),
+  "POST /v1/services/svc_1/uploads": () => json({ data: { id: "upl_1", sha256: "x", size: 1, files: 3 } }, 201),
+  "POST /v1/services/svc_1/builds": () => json({ data: { id: "bld_1", deployment_id: "dep_1" } }, 202),
+  "GET /v1/deployments/dep_1": deploymentRoute("live"),
+});
+
+describe("deploy before sign-in (sandbox)", () => {
+  it("creates the sandbox, uploads without secrets and ignored files, waits until live, and keeps the token private", async () => {
+    const api = fakeApi(sandboxRoutes());
+    const r = await run(["deploy", "--json"], api);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatchObject({ status: "live", url: "https://quiet-fox-1234.figala.app", deployment_id: "dep_1", sandbox: { id: "sbx_1", claimed: false } });
+    expect(r.out.next_step).toMatch(/figala claim/);
+    const create = api.of("POST", "/v1/sandbox/deployments")[0]!;
+    expect(create.auth).toBeNull();
+    expect(create.body).toMatchObject({ client_id: "figala-cli", cli_version: "0.2.0" });
+    const up = api.of("POST", "/v1/services/svc_1/uploads")[0]!;
+    expect(up.auth).toBe("Bearer fsb_testtoken");
+    expect(up.type).toBe("application/gzip");
+    expect(await tarEntries(up.raw!)).toEqual([".gitignore", "package.json", "server.js"]);
+    expect(api.of("POST", "/v1/services/svc_1/builds")[0]!.body).toEqual({ upload_id: "upl_1", deploy: true });
+    expect(r.stderr).toMatch(/left out .*\.env/);
+    expect(r.stderr).toMatch(/uploading 3 files \(\d+ B\)/);
+    const st = join(dir, ".figala", "sandbox.json");
+    expect(statSync(st).mode & 0o777).toBe(0o600);
+    expect(readFileSync(join(dir, ".figala", ".gitignore"), "utf8")).toBe("*\n");
+    expect(r.stdout).not.toContain("fsb_testtoken");
+  });
+
+  it("reuses the folder's sandbox on the next deploy", async () => {
+    const api = fakeApi(sandboxRoutes());
+    await run(["deploy", "--json"], api);
+    const r = await run(["deploy", "--json"], api);
+    expect(r.code).toBe(0);
+    expect(api.of("POST", "/v1/sandbox/deployments")).toHaveLength(1);
+    expect(api.of("POST", "/v1/services/svc_1/uploads")).toHaveLength(2);
+  });
+
+  it("takes the agent's name as client_id and prints JSON for agents without --json", async () => {
+    const api = fakeApi(sandboxRoutes());
+    const r = await run(["deploy"], api, { AI_AGENT: "codex" });
+    expect(r.code).toBe(0);
+    expect(r.out.status).toBe("live");
+    expect(api.of("POST", "/v1/sandbox/deployments")[0]!.body).toMatchObject({ client_id: "codex" });
+  });
+
+  it("over the daily limit exits with 3 (sign in removes the limit) and keeps next_step", async () => {
+    const api = fakeApi({ "POST /v1/sandbox/deployments": () => json({ error: { code: "sandbox.daily_limit", message: "Three deployments a day before sign-in.", next_step: "Sign in: figala login." } }, 429) });
+    const r = await run(["deploy", "--json"], api);
+    expect(r.code).toBe(3);
+    expect(r.out.error).toMatchObject({ code: "sandbox.daily_limit", status: 429, next_step: "Sign in: figala login." });
+  });
+
+  it("claim prints the link; after the claim the status drops the token and keeps the project link", async () => {
+    let claimed = false;
+    const api = fakeApi({
+      ...sandboxRoutes(),
+      "GET /v1/sandbox/deployments/sbx_1": () => json({ data: { id: "sbx_1", status: claimed ? "claimed" : "active" } }),
+      "POST /v1/sandbox/deployments/sbx_1/claim": () => json({ data: { user_code: "BCDF-GHJK", claim_url: "https://figala.dev/atvetel?code=BCDF-GHJK", expires_in: 900, expires_at: "x", interval: 5 } }, 201),
+    });
+    await run(["deploy", "--json"], api);
+    const c = await run(["claim", "--json"], api);
+    expect(c.code).toBe(0);
+    expect(c.out).toMatchObject({ status: "pending", claim_url: "https://figala.dev/atvetel?code=BCDF-GHJK", user_code: "BCDF-GHJK" });
+    claimed = true;
+    const s = await run(["claim", "--status", "--json"], api);
+    expect(s.out).toMatchObject({ status: "claimed" });
+    expect(s.out.next_step).toMatch(/figala login/);
+    expect(existsSync(join(dir, ".figala", "sandbox.json"))).toBe(false);
+    expect(JSON.parse(readFileSync(join(dir, ".figala", "project.json"), "utf8"))).toMatchObject({ project_id: "prj_1" });
+  });
+
+  it("claim --wait returns once the user claimed it", async () => {
+    let polls = 0;
+    const api = fakeApi({
+      ...sandboxRoutes(),
+      "GET /v1/sandbox/deployments/sbx_1": () => json({ data: { id: "sbx_1", status: ++polls > 3 ? "claimed" : "active" } }),
+      "POST /v1/sandbox/deployments/sbx_1/claim": () => json({ data: { user_code: "BCDF-GHJK", claim_url: "https://figala.dev/atvetel?code=BCDF-GHJK", expires_in: 900, interval: 5 } }, 201),
+    });
+    await run(["deploy", "--json"], api);
+    const r = await run(["claim", "--wait", "--json"], api);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatchObject({ status: "claimed", project_id: "prj_1" });
+  });
+});
+
+describe("deploy signed in", () => {
+  const signedRoutes = (final: "live" | "failed"): Record<string, Handler> => {
+    let created = false;
+    let services = 0;
+    return {
+      "GET /v1/projects": () => json({ data: created ? [{ id: "prj_9", slug: "my-app", name: "my-app", plan: "free", url: "https://my-app.figala.app", status: "active" }] : [], next_cursor: null }),
+      "POST /v1/projects": () => { created = true; return json({ data: { id: "prj_9", slug: "my-app", name: "my-app", plan: "free", url: "https://my-app.figala.app", status: "active" } }, 201); },
+      "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app", environments: [],
+        services: services ? [{ id: "svc_9", name: "web", type: "web", primary: true, urls: ["https://my-app.figala.app"], environment_id: "env_9", live_deployment_id: null, last_deployment: null }] : [] } }),
+      "POST /v1/projects/prj_9/services": () => { services++; return json({ data: { id: "svc_9" } }, 201); },
+      "POST /v1/services/svc_9/uploads": () => json({ data: { id: "upl_9" } }, 201),
+      "POST /v1/services/svc_9/builds": () => json({ data: { id: "bld_1", deployment_id: "dep_1" } }, 202),
+      "GET /v1/deployments/dep_1": deploymentRoute(final),
+      "GET /v1/deployments/dep_1/explanation": () => json({ data: { explanation: { cause: "The app exits right after start.", evidence: ["Error: Cannot find module 'express'"],
+        fix: ["Add express to dependencies in package.json, then deploy again."] } } }),
+    };
+  };
+
+  it("creates the project named after package.json's folder, the web service, and links the folder", async () => {
+    const api = fakeApi(signedRoutes("live"));
+    const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(0);
+    expect(r.out).toMatchObject({ status: "live", project: { id: "prj_9" }, service: { name: "web" }, url: "https://my-app.figala.app" });
+    expect(api.of("POST", "/v1/projects")[0]!.body).toMatchObject({ plan: "free" });
+    expect(api.of("POST", "/v1/projects/prj_9/services")[0]!.body).toEqual({ name: "web", type: "web", primary: true });
+    expect(api.calls.every((c) => c.auth === "Bearer fgl_abcdefghijklmnop" && c.org === null)).toBe(true);
+    expect(JSON.parse(readFileSync(join(dir, ".figala", "project.json"), "utf8"))).toMatchObject({ project_id: "prj_9" });
+  });
+
+  it("applies the folder's figala.toml before the upload, so the database and predeploy are in place (27th probe, 11-12)", async () => {
+    writeFileSync(join(dir, "figala.toml"), 'project = "my-app"\n\n[services.web]\npredeploy = "npm run db:migrate"\n\n[databases.db]\nengine = "postgres"\n');
+    const api = fakeApi({ ...signedRoutes("live"),
+      "PUT /v1/projects/prj_9/config": () => json({ data: { dry_run: false, changes: ["web: new web service", "db: new postgres database"], warnings: [], requires: "none", created_services: ["web"] } }) });
+    const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(0);
+    expect(r.out).toMatchObject({ status: "live", config: { applied: true, changes: ["web: new web service", "db: new postgres database"] } });
+    const put = api.of("PUT", "/v1/projects/prj_9/config")[0]!;
+    expect(put.type).toBe("application/toml");
+    expect(put.raw?.toString("utf8")).toContain("[databases.db]");
+    const sorrend = api.calls.map((c) => `${c.method} ${c.path}`);
+    expect(sorrend.indexOf("PUT /v1/projects/prj_9/config")).toBeLessThan(sorrend.indexOf("POST /v1/services/svc_9/uploads"));
+  });
+
+  it("an invalid figala.toml stops before the upload with every error", async () => {
+    writeFileSync(join(dir, "figala.toml"), '[services.web]\ntype = "lambda"\n');
+    const api = fakeApi({ ...signedRoutes("live"),
+      "PUT /v1/projects/prj_9/config": () => json({ error: { code: "config.invalid", message: "services.web.type: Invalid option", details: [{ path: "services.web.type", message: "Invalid option", line: 2, column: 8 }] } }, 422) });
+    const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(1);
+    expect(r.out.error).toMatchObject({ code: "config.invalid", details: [{ path: "services.web.type", line: 2 }] });
+    expect(api.of("POST", "/v1/services/svc_9/uploads")).toHaveLength(0);
+  });
+
+  it("in a Studio organization the new project runs from the shared pool (the API refuses free there)", async () => {
+    const api = fakeApi({ ...signedRoutes("live"),
+      "GET /v1/me": () => json({ data: { user: null, organization: { id: "org_1", slug: "studio", plan_kind: "studio" }, organizations: [], auth: { type: "api_token", scopes: ["admin"] } } }) });
+    const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(0);
+    expect(api.of("POST", "/v1/projects")[0]!.body).toMatchObject({ plan: "pool" });
+  });
+
+  it("a failed deployment exits with 1 and carries the explanation; next_step is the first fix", async () => {
+    const api = fakeApi(signedRoutes("failed"));
+    const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(1);
+    expect(r.out.error.message).toBe("the deployment failed: the app exits right after start");
+    expect(r.out.error).toMatchObject({ code: "deploy.crash_loop", status: "failed", build_id: "bld_1", explanation: { cause: "The app exits right after start." },
+      next_step: "Add express to dependencies in package.json, then deploy again." });
+  });
+
+  it("sends Figala-Org with an OAuth token; without an organization the API's org.not_selected exits with 2", async () => {
+    const api = fakeApi({ ...signedRoutes("live"), "GET /v1/me": () => json({ data: { organizations: [] } }),
+      "GET /v1/projects": (c) => c.org ? json({ data: [], next_cursor: null }) : json({ error: { code: "org.not_selected", message: "An OAuth token needs the Figala-Org header." } }, 400),
+      "POST /v1/projects": (c) => c.org ? json({ data: { id: "prj_9" } }, 201) : json({ error: { code: "org.not_selected", message: "An OAuth token needs the Figala-Org header." } }, 400) });
+    const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "eyJhbGciOi.jwt.token" });
+    expect(r.code).toBe(2);
+    expect(r.out.error.next_step).toMatch(/figala orgs use/);
+    const r2 = await run(["deploy", "--json", "--org", "org_1"], api, { FIGALA_TOKEN: "eyJhbGciOi.jwt.token" });
+    expect(r2.code).toBe(0);
+    expect(api.of("POST", "/v1/projects").at(-1)!.org).toBe("org_1");
+  });
+
+  it("without a payment method: exit 1, the checkout link in the JSON and, for people, on stderr", async () => {
+    const pay = { error: { code: "billing.payment_required", message: "The organization has no subscription yet.", next_step: "The user adds a payment method: give them the checkout_url, then retry.",
+      checkout_url: "https://figala.dev/szamlazas?org=org_1" } };
+    const api = fakeApi({ ...signedRoutes("live"), "POST /v1/services/svc_9/uploads": () => json(pay, 402) });
+    const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(1);
+    expect(r.out.error).toMatchObject({ code: "billing.payment_required", status: 402, checkout_url: "https://figala.dev/szamlazas?org=org_1" });
+    const t = await run(["deploy"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(t.stdout).toBe("");
+    expect(t.stderr).toContain("checkout: https://figala.dev/szamlazas?org=org_1");
+    expect(t.stderr).toContain("next: The user adds a payment method");
+  });
+
+  it("an invalid token exits with 3", async () => {
+    const api = fakeApi({ "GET /v1/me": () => json({ error: { code: "auth.invalid_token", message: "The token is invalid." } }, 401) });
+    const r = await run(["whoami", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(3);
+    expect(r.out.error).toMatchObject({ code: "auth.invalid_token", next_step: expect.stringMatching(/figala login/) });
+  });
+});
+
+describe("login", () => {
+  const oauth = (polls: string[]) => {
+    let i = 0;
+    return fakeApi({
+      "GET /v1/cli": () => json({ client_id: "figala-cli", device_authorization_endpoint: `${API}/api/auth/device/code`, token_endpoint: `${API}/api/auth/oauth2/token`, resource: API, scopes: ["read", "deploy", "admin"] }),
+      "POST /api/auth/device/code": () => json({ device_code: "dev-secret", user_code: "WXYZ-BCDF", verification_uri: "https://figala.dev/device", verification_uri_complete: "https://figala.dev/device?user_code=WXYZ-BCDF", interval: 5, expires_in: 900 }),
+      "POST /api/auth/oauth2/token": () => {
+        const p = polls[Math.min(i++, polls.length - 1)];
+        if (p === "429") return new Response("", { status: 429, headers: { "retry-after": "12" } });
+        return p === "ok" ? json({ access_token: "at-secret", refresh_token: "rt-secret", expires_in: 3600 }) : json({ error: p }, 400);
+      },
+      "GET /v1/me": (c) => json({ data: { user: { email: "dev@example.com" }, organizations: [{ id: "org_1", slug: "dev", name: "Dev", role: "owner" }], auth: { type: "oauth", via: c.auth } } }),
+    });
+  };
+
+  it("an agent gets the link and exit 3 without waiting; --continue finishes and stores the token privately", async () => {
+    const api = oauth(["authorization_pending", "slow_down", "ok"]);
+    const r = await run(["login"], api, { AI_AGENT: "claude-code" });
+    expect(r.code).toBe(3);
+    expect(r.out).toMatchObject({ status: "pending", user_code: "WXYZ-BCDF", verification_uri_complete: "https://figala.dev/device?user_code=WXYZ-BCDF" });
+    expect(r.out.next_step).toMatch(/login --continue/);
+    expect(r.stdout).not.toContain("dev-secret");
+    expect(api.of("POST", "/api/auth/device/code")[0]!.body).toMatchObject({ client_id: "figala-cli", scope: "read deploy admin", resource: API });
+    const c = await run(["login", "--continue"], api, { AI_AGENT: "claude-code" });
+    expect(c.code).toBe(0);
+    expect(c.out).toMatchObject({ status: "signed_in", user: { email: "dev@example.com" }, organization: { slug: "dev" }, stored_in: "file" });
+    expect(c.stdout).not.toMatch(/at-secret|rt-secret/);
+    const cred = join(cfg, "credentials.json");
+    expect(statSync(cred).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(join(cfg, "config.json"), "utf8"))).toEqual({ org: "org_1" });
+    expect(existsSync(join(cfg, "device.json"))).toBe(false);
+    // The stored OAuth token is used with the default organization.
+    const w = await run(["whoami", "--json"], api);
+    expect(w.code).toBe(0);
+    expect(api.of("GET", "/v1/me").at(-1)).toMatchObject({ auth: "Bearer at-secret", org: "org_1" });
+  });
+
+  it("a 429 while waiting is a slow_down: it waits at least Retry-After and keeps polling (27th probe, 11-12)", async () => {
+    const api = oauth(["429", "authorization_pending", "ok"]);
+    await run(["login", "--json"], api);
+    const varakozas: number[] = [];
+    const c = await run(["login", "--continue", "--json"], api, {}, { sleep: async (ms: number) => { varakozas.push(ms); } });
+    expect(c.code).toBe(0);
+    expect(c.out).toMatchObject({ status: "signed_in" });
+    expect(varakozas[0]).toBeGreaterThanOrEqual(12_000);
+  });
+
+  it("a denied sign-in exits with 3 and asks for a new link", async () => {
+    const api = oauth(["access_denied"]);
+    await run(["login", "--json"], api);
+    const c = await run(["login", "--continue", "--json"], api);
+    expect(c.code).toBe(3);
+    expect(c.out.error).toMatchObject({ code: "login.denied" });
+  });
+
+  it("--continue without a pending sign-in is a clear exit 3", async () => {
+    const c = await run(["login", "--continue", "--json"], oauth(["ok"]));
+    expect(c.code).toBe(3);
+    expect(c.out.error.code).toBe("login.no_pending");
+  });
+});
+
+describe("logs", () => {
+  const routes = (): Record<string, Handler> => ({
+    "GET /v1/projects": () => json({ data: [{ id: "prj_9", slug: "my-app", name: "my-app", plan: "free", url: "u", status: "active" }], next_cursor: null }),
+    "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "u", environments: [],
+      services: [{ id: "svc_9", name: "web", type: "web", primary: true, urls: [], environment_id: "e", live_deployment_id: null, last_deployment: { id: "dep_1", status: "failed", failure: null } }] } }),
+    "GET /v1/services/svc_9/logs": () => json({ data: [{ time: "t2", pod: "p", container: "c", message: "second" }, { time: "t1", pod: "p", container: "c", message: "first" }], since: "s", until: "u" }),
+    "GET /v1/deployments/dep_1": () => json({ data: { id: "dep_1", build_id: "bld_7" } }),
+    "GET /v1/builds/bld_7/logs": (_c, url) => sse([["status", { status: "failed" }], ["line", { container: "build", n: 1, t: "npm ci" }], ["line", { container: "build", n: 2, t: "npm ERR! missing" }],
+      ["end", { status: url.searchParams.get("follow") === "true" ? "failed" : "failed" }]]),
+    "GET /v1/services/svc_9/logs/stream": () => sse([["line", { time: "t3", pod: "p", container: "c", message: "live" }], ["end", {}]]),
+  });
+
+  it("prints the lines oldest first", async () => {
+    writeFileSync(join(dir, "figala.toml"), 'project = "my-app"\n');
+    const r = await run(["logs", "--json", "--since", "1h"], fakeApi(routes()), { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(0);
+    expect(r.out.lines.map((l: { message: string }) => l.message)).toEqual(["first", "second"]);
+  });
+
+  it("--build reads the last deployment's build log; -f prints NDJSON and exits 1 for a failed build", async () => {
+    writeFileSync(join(dir, "figala.toml"), 'project = "my-app"\n');
+    const r = await run(["logs", "--build", "--json"], fakeApi(routes()), { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.out).toMatchObject({ build_id: "bld_7", status: "failed", lines: [{ t: "npm ci" }, { t: "npm ERR! missing" }] });
+    const f = await run(["logs", "--build", "-f", "--json"], fakeApi(routes()), { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(f.code).toBe(1);
+    expect(f.lines.map((l) => JSON.parse(l))).toEqual([{ container: "build", n: 1, t: "npm ci" }, { container: "build", n: 2, t: "npm ERR! missing" }, { event: "end", build_id: "bld_7", status: "failed" }]);
+  });
+
+  it("-f follows the runtime log", async () => {
+    writeFileSync(join(dir, "figala.toml"), 'project = "my-app"\n');
+    const r = await run(["logs", "-f", "--json"], fakeApi(routes()), { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(0);
+    expect(r.out).toMatchObject({ message: "live" });
+  });
+
+  it("--since accepts 30s, 15m, 2h, 7d and dates", () => {
+    const now = Date.parse("2026-11-11T12:00:00Z");
+    expect(sinceToIso("2h", now)).toBe("2026-11-11T10:00:00.000Z");
+    expect(sinceToIso("7d", now)).toBe("2026-11-04T12:00:00.000Z");
+    expect(sinceToIso("2026-11-10T00:00:00Z")).toBe("2026-11-10T00:00:00.000Z");
+    expect(() => sinceToIso("yesterday")).toThrow(/--since/);
+  });
+});
+
+describe("packing and the rest", () => {
+  it("never packs symbolic links, .env files, .git, node_modules, or what .gitignore and .figalaignore exclude", () => {
+    symlinkSync("/etc/passwd", join(dir, "leak"));
+    writeFileSync(join(dir, ".figalaignore"), "secret-notes.txt\n");
+    writeFileSync(join(dir, "secret-notes.txt"), "");
+    mkdirSync(join(dir, "sub"));
+    writeFileSync(join(dir, "sub", ".gitignore"), "local.txt\n");
+    writeFileSync(join(dir, "sub", "local.txt"), "");
+    writeFileSync(join(dir, "sub", "kept.txt"), "");
+    writeFileSync(join(dir, "sub", ".env.production"), "");
+    const r = listFiles(dir);
+    expect(r.files).toEqual([".figalaignore", ".gitignore", "package.json", "server.js", "sub/.gitignore", "sub/kept.txt"]);
+    expect(r.skipped.symlinks).toEqual(["leak"]);
+    expect(r.skipped.env.sort()).toEqual([".env", "sub/.env.production"]);
+  });
+
+  it("init writes figala.toml from the folder and refuses to overwrite it", async () => {
+    const api = fakeApi({});
+    const r = await run(["init", "--json"], api);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatchObject({ project: "my-app", detected: { framework: "express" } });
+    expect(readFileSync(join(dir, "figala.toml"), "utf8")).toMatch(/project = "my-app"/);
+    expect((await run(["init", "--json"], api)).code).toBe(2);
+    expect(api.calls).toHaveLength(0);
+  });
+
+  it("status without sign-in and without a sandbox exits with 3", async () => {
+    const r = await run(["status", "--json"], fakeApi({}));
+    expect(r.code).toBe(3);
+    expect(r.out.error.next_step).toMatch(/figala deploy/);
+  });
+
+  it("the version, and help as JSON for agents", async () => {
+    expect((await run(["--version", "--json"], fakeApi({}))).out).toEqual({ version: "0.2.0" });
+    const h = await run(["help", "--json"], fakeApi({}));
+    expect(h.out.commands.map((c: { name: string }) => c.name)).toContain("deploy");
+    expect(h.out.exit_codes["3"]).toMatch(/sign-in/);
+  });
+});

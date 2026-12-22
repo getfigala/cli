@@ -1,57 +1,68 @@
 # figala
 
-Command line tool for [Figala](https://github.com/getfigala), a European app platform.
+The command line tool for [Figala](https://figala.dev), the European app platform. It deploys a folder, reads logs, and
+links projects. It works the same for people and for AI agents: an agent gets JSON on stdout, no prompts, and an exit
+code that says what to do next.
 
-**Status:** early version. The platform is not publicly available yet, so `figala deploy` and the other platform
-commands do not exist in this release. What works today runs entirely on your machine and sends nothing anywhere.
-
-## Install
-
-```sh
-npm install -g figala
+```bash
+npx figala deploy          # works without an account: the app runs for one hour, only its claimer can see it
+npx figala claim           # a link for the user to keep the app
+npx figala login           # sign in (device code); for an agent it prints the link and exits with 3
 ```
 
-Requires Node.js 20 or newer. No dependencies.
+Node.js 22 or newer for `npx`. Without Node: `curl -fsSL https://figala.dev/install.sh | sh` (Linux, macOS; on Alpine
+and other musl systems `apk add libstdc++ libgcc` first), or `brew install getfigala/tap/figala`, or the binaries on the
+[release page](https://github.com/getfigala/cli/releases) with `SHA256SUMS`.
 
 ## Commands
 
-### `figala init [dir]`
-
-Looks at a project folder and writes a `figala.toml` describing how to build and run it.
-
-```sh
-figala init
-figala init ./apps/web --project recipes
-figala init --json
-```
-
-It recognises Next.js, Nuxt, Astro, SvelteKit, Remix, Vite, Express, Fastify, NestJS, Django, Flask, FastAPI and
-projects with a `Dockerfile`, and suggests a Postgres database when it finds a Postgres client or ORM. It reads
-`package.json`, `requirements.txt`, `pyproject.toml` and the lockfile names. It never reads `.env` files, and secrets do
-not belong in `figala.toml`.
-
-An existing `figala.toml` is left alone unless you pass `--force`. Check the result before you commit it: detection
-is a suggestion.
-
-| Option | Meaning |
+| Command | What it does |
 |---|---|
-| `--project <name>` | project name; by default it comes from `package.json` or the folder name |
-| `--force` | overwrite an existing `figala.toml` |
-| `--stdout` | print the file instead of writing it |
-| `--json` | machine-readable output |
+| `figala deploy [folder]` | Packs the folder (without `.git`, `node_modules`, `.env*`, what `.gitignore` and `.figalaignore` exclude, and symbolic links), uploads it, builds and deploys it, and waits until it is live. Signed in, it creates the project and a `web` service when they do not exist yet. On failure the error carries the platform's explanation and the fix. |
+| `figala claim [--status \| --wait]` | The claim link of a deployment made before sign-in. |
+| `figala login [--continue] [--with-token]` | Device-code sign-in, or an `fgl_` API token from stdin. |
+| `figala logout` | Removes the stored credentials. |
+| `figala whoami` | The user, the organization, the scopes. |
+| `figala orgs [use <slug>]` | The organizations; sets the default one. |
+| `figala projects` | The organization's projects. |
+| `figala init` | Writes `figala.toml` from what the folder looks like. |
+| `figala link [project]` | Links the folder to a project. |
+| `figala status` | The project's services and their deployments. |
+| `figala logs [-f] [--since 1h] [-q text]` | The service's log; `--build` for the build log. With `--json`, `-f` prints one JSON object per line. |
+| `figala open [--print]` | Opens the app's address. |
+| `figala env [list \| set \| unset \| pull \| push]` | Variables of the service, environment, project or organization (`--scope`). A new variable is secret (its value never comes back) unless `--plain` or a public prefix (`NEXT_PUBLIC_`, `VITE_`, …); `--stdin` keeps a value out of the process list. |
+| `figala redeploy` | Deploys the live version again without a build, so new variables take effect. |
+| `figala deployments`, `figala rollback [id]` | The deployments; back to an earlier live one (asks first). |
+| `figala restart`, `figala scale <n>` | Rolling restart; 0-10 instances (0 asks first). |
+| `figala job run -- <command>` | A one-off job with the live version's image and variables; its log follows, the exit code says whether it succeeded. |
+| `figala domains [add \| status \| verify \| mode \| remove]` | Custom domains: `add` prints the DNS records to set. |
+| `figala db [create \| status \| query \| backups \| restore \| swap \| ca \| pool \| public \| delete]` | Databases. `query` reads by default; `--write`, `swap` and `delete` ask first. |
+| `figala db connect [--port n]`, `figala db shell [-- psql args]` | The database through a tunnel (a WebSocket to the platform, a local port on 127.0.0.1): no public access needed. `shell` starts `psql` (`mariadb`, `valkey-cli`) with the password in its environment, never on its command line. For an agent `connect` prints the password only with `--show-password`. |
+| `figala run -- <command>` | A local command with the service's variables, secrets included; the databases they point to are reached through local tunnels (`DATABASE_URL`, `PGHOST`, … rewritten to 127.0.0.1). `FIGALA_TOKEN` is not passed on; the exit code is the command's. |
+| `figala git connect <owner/repo>` | A push to the branch deploys. |
+| `figala templates [deploy <id> --repo <name>]` | Templates as a new GitHub repository. |
+| `figala previews [approve \| sleep \| wake \| protect]` | Pull request previews. |
+| `figala export [--download <dir>]` | The whole project: databases, volumes, files, variables. |
+| `figala mail [enable \| domains \| smtp \| log \| stats \| suppressions]` | App email. |
 
-### `figala check-name <project>`
+`figala help --json` describes every command and flag.
 
-Checks a project name against the naming rules: 3 to 24 characters, `a-z`, `0-9` and `-`, starts with a letter, does
-not end with `-`, no `--`, and not a reserved name. It does not check whether the name is taken.
+## For agents and CI
 
-## Exit codes
+- Output is JSON when `--json` is given or an agent runs the tool (`AI_AGENT`, `CLAUDECODE`, `CURSOR_AGENT`,
+  `CODEX_*`, …). `FIGALA_OUTPUT=text` or `json` overrides it. Messages and progress go to stderr.
+- Exit codes: `0` success, `1` error, `2` usage error, `3` sign-in needed. An error's JSON has `code`, `message`,
+  `next_step` and `retryable`.
+- No prompts without a terminal, in CI, under an agent, or with `--no-input`.
+- A destructive step (rollback, delete, a writing query, 0 instances) needs `--yes`. Without it an agent gets exit code 2
+  with `confirmation_required`: it asks the user, then runs the command again with `--yes`.
+- `FIGALA_TOKEN` takes an `fgl_` API token (for CI) and is never stored.
 
-| Code | Meaning |
-|---|---|
-| 0 | success |
-| 1 | the command failed, for example `figala.toml` already exists |
-| 2 | wrong usage or invalid name |
+## Where credentials live
+
+The system keychain (macOS Keychain, Windows Credential Manager, Secret Service on Linux). Without one, a file readable
+only by the user: `~/.config/figala/credentials.json` (mode 0600). The token of a deployment made before sign-in lives in
+`.figala/sandbox.json` in the project folder for one hour; `.figala/` has its own `.gitignore`.
 
 ## License
 

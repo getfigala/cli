@@ -1,0 +1,44 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "dev.figala/figala",
+  "title": "Figala",
+  "description": "European app platform: web, workers, cron, Postgres with restore, file storage and email.",
+  "websiteUrl": "https://figala.dev",
+  "repository": {
+    "url": "https://github.com/getfigala/cli",
+    "source": "github"
+  },
+  "version": "0.2.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "figala",
+      "version": "0.2.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "FIGALA_TOKEN",
+          "description": "Figala API token (fgl_...). Optional: without it the CLI's own login (figala login) is used.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        }
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.figala.dev/mcp"
+    }
+  ]
+}

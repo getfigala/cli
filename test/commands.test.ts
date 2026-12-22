@@ -1,0 +1,438 @@
+// The commands of the second part against a fake API: variables (secrets from stdin, never echoed), redeploy, rollback and
+// the confirmation of destructive steps, jobs with their log, domains, databases, git, templates, previews, export, mail.
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { beforeEach, describe, expect, it } from "vitest";
+import { parseDotenv } from "../src/commands/env.ts";
+import { fakeApi, folders, type Handler, json, runIn, sse } from "./helpers.ts";
+
+const TOKEN = { FIGALA_TOKEN: "fgl_abcdefghijklmnop" };
+let f: { cfg: string; dir: string };
+beforeEach(() => { f = folders(); writeFileSync(join(f.dir, "figala.toml"), 'project = "my-app"\n'); });
+const run = (args: string[], api: ReturnType<typeof fakeApi>, stdin?: string) => runIn(f, ["--json", ...args], api, TOKEN, stdin);
+const runText = (args: string[], api: ReturnType<typeof fakeApi>) => runIn(f, args, api, { ...TOKEN, FIGALA_OUTPUT: "text" });
+
+const project = (extra: Record<string, Handler> = {}) => fakeApi({
+  "GET /v1/projects": () => json({ data: [{ id: "prj_9", slug: "my-app", name: "my-app", plan: "pro", url: "https://my-app.figala.app", status: "active" }], next_cursor: null }),
+  "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app",
+    environments: [{ id: "env_9", name: "production", kind: "production" }, { id: "env_12", name: "pr-12", kind: "preview" }],
+    services: [{ id: "svc_9", name: "web", type: "web", primary: true, urls: ["https://my-app.figala.app"], environment_id: "env_9", live_deployment_id: "dep_2",
+      last_deployment: { id: "dep_2", status: "live", failure: null } }] } }),
+  ...extra,
+});
+
+describe("env", () => {
+  const vars = [{ key: "API_KEY", value: null, secret: true, build: false, runtime: true, updated_at: "t" }, { key: "MODE", value: "prod", secret: false, build: false, runtime: true, updated_at: "t" }];
+
+  it("lists the service's variables; a secret value never comes out", async () => {
+    const api = project({ "GET /v1/services/svc_9/variables": () => json({ data: vars }) });
+    const r = await run(["env"], api);
+    expect(r.out).toMatchObject({ scope: "service", name: "web", variables: vars });
+    const t = await runText(["env"], api);
+    expect(t.stdout).toBe("API_KEY=(secret)\nMODE=prod\n");
+  });
+
+  it("--plain makes a variable readable; --secret and --plain exclude each other", async () => {
+    const api = project({ "PUT /v1/services/svc_9/variables": () => json({ data: vars, requires: "redeploy" }) });
+    await run(["env", "set", "MODE=prod", "--plain"], api);
+    expect(api.of("PUT", "/v1/services/svc_9/variables")[0]!.body).toEqual({ variables: { MODE: { value: "prod", secret: false } } });
+    expect((await run(["env", "set", "A=1", "--plain", "--secret"], api)).code).toBe(2);
+  });
+
+  it("set: the values are not echoed; a runtime change asks for a redeploy", async () => {
+    const api = project({ "PUT /v1/services/svc_9/variables": () => json({ data: vars, requires: "redeploy" }) });
+    const r = await run(["env", "set", "MODE=prod", "URL=https://x.test/a=b"], api);
+    expect(api.of("PUT", "/v1/services/svc_9/variables")[0]!.body).toEqual({ variables: { MODE: "prod", URL: "https://x.test/a=b" } });
+    expect(r.out).toMatchObject({ set: ["MODE", "URL"], requires: "redeploy", next_step: expect.stringMatching(/figala redeploy/) });
+    expect(r.stdout).not.toContain("https://x.test");
+  });
+
+  it("set --stdin --secret: the value from stdin, marked secret, never in the output", async () => {
+    const api = project({ "PUT /v1/services/svc_9/variables": () => json({ data: vars, requires: "redeploy" }) });
+    const r = await run(["env", "set", "API_KEY", "--stdin", "--secret"], api, "sk-very-secret\n");
+    expect(r.code).toBe(0);
+    expect(api.of("PUT", "/v1/services/svc_9/variables")[0]!.body).toEqual({ variables: { API_KEY: { value: "sk-very-secret", secret: true } } });
+    expect(r.stdout + r.stderr).not.toContain("sk-very-secret");
+  });
+
+  it("unset sends null; the scope flag picks the environment, the project or the organization", async () => {
+    const api = project({
+      "PUT /v1/environments/env_12/variables": () => json({ data: [], requires: "none" }),
+      "PUT /v1/projects/prj_9/variables": () => json({ data: [], requires: "rebuild" }),
+      "GET /v1/me": () => json({ data: { organization: { id: "org_1" } } }),
+      "GET /v1/orgs/org_1/variables": () => json({ data: [] }),
+    });
+    await run(["env", "unset", "OLD", "--scope", "environment", "--env", "pr-12"], api);
+    expect(api.of("PUT", "/v1/environments/env_12/variables")[0]!.body).toEqual({ variables: { OLD: null } });
+    const p = await run(["env", "set", "NEXT_PUBLIC_X=1", "--build", "--scope", "project"], api);
+    expect(api.of("PUT", "/v1/projects/prj_9/variables")[0]!.body).toEqual({ variables: { NEXT_PUBLIC_X: { value: "1", build: true } } });
+    expect(p.out.next_step).toMatch(/rebuild/);
+    expect((await run(["env", "--scope", "org"], api)).code).toBe(0);
+    expect((await run(["env", "--scope", "nope"], api)).code).toBe(2);
+  });
+
+  it("push reads a dotenv file; pull writes the non-secret values and does not overwrite", async () => {
+    const api = project({ "PUT /v1/services/svc_9/variables": () => json({ data: vars, requires: "redeploy" }), "GET /v1/services/svc_9/variables": () => json({ data: vars }) });
+    writeFileSync(join(f.dir, "prod.env"), 'export A=1\nB="two words" # c\nC=\'lit $X\'\n# comment\nD=x # trailing\n');
+    await run(["env", "push", "prod.env", "--secret"], api);
+    expect(api.of("PUT", "/v1/services/svc_9/variables")[0]!.body).toEqual({ variables: {
+      A: { value: "1", secret: true }, B: { value: "two words", secret: true }, C: { value: "lit $X", secret: true }, D: { value: "x", secret: true } } });
+    const p = await run(["env", "pull"], api);
+    expect(p.out).toMatchObject({ written: 1, secret_not_written: ["API_KEY"] });
+    expect(readFileSync(join(f.dir, ".env.figala"), "utf8")).toContain("MODE=prod\n");
+    expect(readFileSync(join(f.dir, ".env.figala"), "utf8")).toContain("# API_KEY is secret");
+    expect((await run(["env", "pull"], api)).code).toBe(2);
+  });
+
+  it("parseDotenv: escapes and a value over several lines", () => {
+    expect(parseDotenv('K="a\\nb \\"q\\""\nM="line1\nline2"\nN=plain')).toEqual({ K: 'a\nb "q"', M: "line1\nline2", N: "plain" });
+  });
+});
+
+describe("deployments, redeploy, rollback, scale", () => {
+  const deps = [
+    { id: "dep_2", status: "live", build_id: "bld_2", live_at: "t2", trigger: "push", created_at: "t2" },
+    { id: "dep_1", status: "superseded", build_id: "bld_1", live_at: "t1", trigger: "push", created_at: "t1" },
+    { id: "dep_0", status: "failed", build_id: "bld_0", live_at: null, trigger: "push", created_at: "t0" },
+  ];
+  const routes = (): Record<string, Handler> => ({
+    "GET /v1/services/svc_9/deployments": () => json({ data: deps }),
+    "GET /v1/deployments/dep_2": () => json({ data: { id: "dep_2", status: "live", build_id: "bld_2" } }),
+    "POST /v1/services/svc_9/deployments": () => json({ data: { id: "dep_3", status: "queued" } }, 202),
+    "GET /v1/deployments/dep_3": () => json({ data: { id: "dep_3", status: "live" } }),
+    "POST /v1/deployments/dep_1/rollback": () => json({ data: { id: "dep_4", build_id: "bld_1", status: "queued" }, migration_between: true }, 202),
+    "GET /v1/deployments/dep_4": () => json({ data: { id: "dep_4", status: "live" } }),
+    "POST /v1/services/svc_9/scale": (c) => json({ data: { id: "svc_9" }, warnings: (c.body as { replicas: number }).replicas > 1 ? ["Next.js: the cache is separate per instance"] : [] }),
+  });
+
+  it("redeploy deploys the live build again and waits", async () => {
+    const api = project(routes());
+    const r = await run(["redeploy"], api);
+    expect(api.of("POST", "/v1/services/svc_9/deployments")[0]!.body).toEqual({ build_id: "bld_2" });
+    expect(r.out).toMatchObject({ status: "live", deployment_id: "dep_3", redeploy_of: "dep_2" });
+  });
+
+  it("rollback: an agent without --yes gets exit 2 and asks the user; with --yes it goes to the previous live one", async () => {
+    const api = project(routes());
+    const r = await run(["rollback"], api);
+    expect(r.code).toBe(2);
+    expect(r.out.error).toMatchObject({ code: "confirmation_required", next_step: expect.stringMatching(/Ask the user.*--yes/) });
+    expect(api.of("POST", "/v1/deployments/.*/rollback")).toHaveLength(0);
+    const y = await run(["rollback", "--yes"], api);
+    expect(y.code).toBe(0);
+    expect(y.out).toMatchObject({ status: "live", rollback_of: "dep_1", migration_between: true });
+    expect(y.stderr).toMatch(/database does not roll back/);
+  });
+
+  it("deployments marks the live one; scale 0 asks first, scale 2 passes the warning on", async () => {
+    const api = project(routes());
+    const d = await run(["deployments"], api);
+    expect(d.out.deployments.find((x: { live: boolean }) => x.live).id).toBe("dep_2");
+    expect((await run(["scale", "0"], api)).code).toBe(2);
+    const s = await run(["scale", "2"], api);
+    expect(s.out).toMatchObject({ replicas: 2, warnings: ["Next.js: the cache is separate per instance"] });
+    expect((await run(["scale", "11"], api)).code).toBe(2);
+  });
+});
+
+describe("job", () => {
+  const routes = (end: { status: string; exit_code: number | null; reason: string | null }): Record<string, Handler> => ({
+    "POST /v1/services/svc_9/jobs": () => json({ data: { id: "job_1", status: "queued" } }, 202),
+    "GET /v1/jobs/job_1/logs": () => sse([["status", { status: "running" }], ["line", { n: 1, t: "seeding" }], ["line", { n: 2, t: "done" }], ["end", end]]),
+  });
+
+  it("runs the command, prints the lines as NDJSON, and ends with the result", async () => {
+    const api = project(routes({ status: "succeeded", exit_code: 0, reason: null }));
+    const r = await run(["job", "run", "--", "npm", "run", "seed", "--", "--count=10", "two words"], api);
+    expect(r.code).toBe(0);
+    expect(api.of("POST", "/v1/services/svc_9/jobs")[0]!.body).toEqual({ command: "npm run seed -- --count=10 'two words'" });
+    expect(r.lines.map((l) => JSON.parse(l))).toEqual([{ n: 1, t: "seeding" }, { n: 2, t: "done" }, { id: "job_1", status: "succeeded", exit_code: 0 }]);
+  });
+
+  it("a failed job exits with 1 with its exit code", async () => {
+    const r = await run(["job", "run", "--", "false"], project(routes({ status: "failed", exit_code: 3, reason: "job.failed: the command failed (exit code: 3)" })));
+    expect(r.code).toBe(1);
+    expect(r.out.error).toMatchObject({ code: "job.failed", exit_code: 3, message: "the job failed: the command failed (exit code: 3)", next_step: "Read the log: figala job logs job_1." });
+  });
+});
+
+describe("domains", () => {
+  const dom = { id: "dom_1", hostname: "www.example.com", service_id: "svc_9", status: "pending_dns", reason_text: null, warnings: [], ssl_status: null,
+    records: [{ type: "TXT", name: "_figala.www.example.com", value: "figala-verify=abc", purpose: "ownership", phase: 1 }, { type: "CNAME", name: "www.example.com", value: "x7.figala.app", purpose: "routing", phase: 1 }] };
+  let checked = false;
+  const routes = (): Record<string, Handler> => ({
+    "POST /v1/services/svc_9/domains": () => json({ data: dom }, 201),
+    "GET /v1/services/svc_9/domains": () => json({ data: [dom] }),
+    "POST /v1/domains/dom_1/check": () => { checked = true; return json({ data: { id: "dom_1", queued: true } }, 202); },
+    "GET /v1/domains/dom_1": () => json({ data: checked ? { ...dom, status: "active", records: [], last_checked_at: "t2" } : { ...dom, last_checked_at: "t1" } }),
+    "DELETE /v1/domains/dom_1": () => json({ data: { ...dom, status: "removed", delete_records: [{ type: "CNAME", name: "www.example.com" }] } }),
+  });
+
+  it("add prints the records to set; verify by hostname; remove asks first and lists the records to delete", async () => {
+    const api = project(routes());
+    const t = await runText(["domains", "add", "www.example.com"], api);
+    expect(t.stdout).toMatch(/_figala\.www\.example\.com\s+figala-verify=abc/);
+    expect(t.stdout).toMatch(/figala domains verify www\.example\.com/);
+    const v = await run(["domains", "verify", "www.example.com"], api);
+    expect(v.out.status).toBe("active");
+    expect(api.of("POST", "/v1/domains/dom_1/check")).toHaveLength(1);
+    expect((await run(["domains", "remove", "www.example.com"], api)).code).toBe(2);
+    const rm = await run(["domains", "remove", "www.example.com", "--yes"], api);
+    expect(rm.out).toMatchObject({ removed: "www.example.com", next_step: expect.stringMatching(/Remove these records/) });
+  });
+});
+
+describe("db", () => {
+  let status = "creating";
+  const one = (s: string) => ({ id: "db_1", name: "db", engine: "postgres", version: 18, status: s, status_reason: null, storage_gb: 1, reference: "${{db.DATABASE_URL}}",
+    internal_host: "pg-db-rw", port: 5432, backup: null, pool: { enabled: false }, public_access: { enabled: false, host: null } });
+  const routes = (dbs = [one("ready")]): Record<string, Handler> => ({
+    "GET /v1/environments/env_9/databases": () => json({ data: dbs }),
+    "POST /v1/environments/env_9/databases": () => json({ data: one("creating") }, 202),
+    "GET /v1/databases/db_1": () => { const s = status; status = "ready"; return json({ data: one(s) }); },
+    "POST /v1/databases/db_1/query": () => json({ data: { mode: "read", command: "SELECT", columns: [{ name: "id" }, { name: "email" }], rows: [["1", "a@x.test"]], row_count: 1, truncated: false, duration_ms: 4 } }),
+    "DELETE /v1/databases/db_1": () => json({ data: {} }),
+    "GET /v1/databases/db_1/ca": () => new Response("-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n", { headers: { "content-type": "application/x-pem-file" } }),
+  });
+
+  it("create waits until ready and points to the reference", async () => {
+    status = "creating";
+    const api = project(routes([]));
+    const r = await run(["db", "create", "--extension", "pgvector", "--extension", "pg_trgm"], api);
+    expect(api.of("POST", "/v1/environments/env_9/databases")[0]!.body).toEqual({ extensions: ["pgvector", "pg_trgm"] });
+    expect(r.out).toMatchObject({ status: "ready", reference: "${{db.DATABASE_URL}}" });
+  });
+
+  it("create --version 17 is the database version, not the CLI's version (27th probe, 11-12)", async () => {
+    status = "creating";
+    const api = project(routes([]));
+    const r = await run(["db", "create", "--version", "17"], api);
+    expect(r.out).toMatchObject({ status: "ready" });
+    expect(api.of("POST", "/v1/environments/env_9/databases")[0]!.body).toMatchObject({ version: 17 });
+  });
+
+  it("create works before the first deployment (no service yet), and so does env set on the environment (27th probe, 11-12)", async () => {
+    status = "creating";
+    const noService = (extra: Record<string, Handler>) => fakeApi({ ...routes([]),
+      "GET /v1/projects": () => json({ data: [{ id: "prj_9", slug: "my-app", name: "my-app", plan: "pro", url: "https://my-app.figala.app", status: "active" }], next_cursor: null }),
+      "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app", environments: [{ id: "env_9", name: "production", kind: "production" }], services: [] } }),
+      ...extra });
+    const api = noService({ "PUT /v1/environments/env_9/variables": () => json({ data: [], requires: "none" }) });
+    const r = await run(["db", "create"], api);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatchObject({ status: "ready" });
+    const e = await run(["env", "set", "MODE=prod", "--scope", "environment"], api);
+    expect(e.code).toBe(0);
+    expect(api.of("PUT", "/v1/environments/env_9/variables")).toHaveLength(1);
+    const s = await run(["env", "set", "MODE=prod"], api);
+    expect(s.out.error).toMatchObject({ code: "service.not_found" });
+  });
+
+  it("create: still creating after the timeout is exit 1, retryable, with the next step", async () => {
+    const stuck = project({ ...routes([]), "GET /v1/databases/db_1": () => json({ data: one("creating") }) });
+    const r = await run(["db", "create", "--timeout", "1"], stuck);
+    expect(r.code).toBe(1);
+    expect(r.out.error).toMatchObject({ code: "database.timeout", retryable: true, next_step: expect.stringMatching(/figala db status db/) });
+  });
+
+  it("query reads by default; --write asks first; delete asks first and confirms with the name", async () => {
+    const api = project(routes());
+    const t = await runText(["db", "query", "select id, email from users where id = $1", "--param", "1"], api);
+    expect(api.of("POST", "/v1/databases/db_1/query")[0]!.body).toEqual({ sql: "select id, email from users where id = $1", params: ["1"], mode: "read" });
+    expect(t.stdout).toMatch(/ID\s+EMAIL\n1\s+a@x\.test\nSELECT 1, 4 ms/);
+    expect((await run(["db", "query", "delete from users", "--write"], api)).code).toBe(2);
+    expect((await run(["db", "delete", "db"], api)).code).toBe(2);
+    expect((await run(["db", "delete", "db", "--yes"], api)).code).toBe(0);
+    expect(api.of("DELETE", "/v1/databases/db_1")[0]!.query.get("confirm")).toBe("db");
+  });
+
+  it("ca writes the PEM; with two databases a name is required", async () => {
+    const api = project(routes());
+    const c = await run(["db", "ca"], api);
+    expect(readFileSync(c.out.path, "utf8")).toMatch(/BEGIN CERTIFICATE/);
+    const two = project(routes([one("ready"), { ...one("ready"), id: "db_2", name: "cache" }]));
+    const r = await run(["db", "status"], two);
+    expect(r.code).toBe(2);
+    expect(r.out.error.databases).toEqual(["db", "cache"]);
+  });
+});
+
+describe("git, templates, previews, export, mail", () => {
+  it("git connect: a repository outside the installation gives the install link", async () => {
+    const api = project({ "PUT /v1/services/svc_9/source": () => json({ error: { code: "source.repo_not_found", message: "Not in the installation.",
+      github_connect_url: "https://figala.dev/api/github/setup?org=org_1", next_step: "The user installs the app: give them github_connect_url." } }, 404) });
+    const r = await runText(["git", "connect", "acme/shop"], api);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("github connect: https://figala.dev/api/github/setup?org=org_1");
+    expect(api.calls.at(-1)!.body).toEqual({ provider: "github", repo: "acme/shop" });
+  });
+
+  it("templates deploy creates a private repository in the project", async () => {
+    const api = project({ "POST /v1/templates/next-postgres/deploy": () => json({ data: { service_id: "svc_10", build_id: "bld_10", repo: "dev/shop", private: true } }, 202) });
+    const r = await run(["templates", "deploy", "next-postgres", "--repo", "shop"], api);
+    expect(api.calls.at(-1)!.body).toEqual({ project_id: "prj_9", repo_name: "shop", private: true });
+    expect(r.out.next_step).toMatch(/logs --build bld_10/);
+  });
+
+  it("templates deploy without --repo: a direct template deploys into the project at once", async () => {
+    const api = project({ "POST /v1/templates/umami/deploy": () => json({ data: { template: "umami", mode: "direct", changes: ["umami: new image service"], warnings: [],
+      deployments: [{ deployment_id: "dep_1", service_id: "svc_1" }], notes: ["The first sign-in is admin / umami: change the password right after the first sign-in."] } }, 202) });
+    const r = await run(["templates", "deploy", "umami"], api);
+    expect(r.code).toBe(0);
+    expect(api.calls.at(-1)!.body).toEqual({ project_id: "prj_9" });
+    expect(r.out.deployments).toEqual([{ deployment_id: "dep_1", service_id: "svc_1" }]);
+    expect(r.out.next_step).toMatch(/figala status/);
+  });
+
+  it("previews: by PR number; the password only from stdin", async () => {
+    const api = project({
+      "GET /v1/projects/prj_9/environments": () => json({ data: [{ id: "env_9", name: "production", kind: "production" },
+        { id: "env_12", name: "pr-12", kind: "preview", preview: { pr_number: 12, status: "awaiting_approval", from_fork: true, title: "Fix", sleeping: false, protection: "none" } }] }),
+      // A valódi API tokennel nem hagy jóvá: a jóváhagyó lap címét adja (8. lépés, 11-13; a régi teszt 202-t színlelt).
+      "POST /v1/environments/env_12/approve": () => json({ error: { code: "preview.needs_person", message: "A fork's code runs only after a person approves it in the browser.",
+        approve_url: "https://figala.dev/elonezet?env=env_12", next_step: "Give the user approve_url." } }, 403),
+      "PATCH /v1/projects/prj_9/preview-protection": () => json({ data: { updated_previews: 1 } }),
+    });
+    expect((await run(["previews"], api)).out.previews).toHaveLength(1);
+    const ap = await run(["previews", "approve", "#12"], api);
+    expect(ap.code).toBe(0);
+    expect(ap.out).toMatchObject({ preview: "pr-12", status: "needs_person", approve_url: "https://figala.dev/elonezet?env=env_12" });
+    expect((await run(["previews", "protect", "password"], api)).code).toBe(2);
+    const p = await run(["previews", "protect", "password", "--stdin"], api, "hunter2-long\n");
+    expect(api.calls.at(-1)!.body).toEqual({ protection: "password", password: "hunter2-long" });
+    expect(p.stdout).not.toContain("hunter2");
+  });
+
+  it("protection: on and off on production by default, another environment with --env; status lists every environment (D92)", async () => {
+    const api = project({
+      "PATCH /v1/environments/env_9/protection": (q) => json({ data: { id: "env_9", protection: (q.body as { protection: string }).protection } }),
+      "PATCH /v1/environments/env_12/protection": () => json({ data: { id: "env_12", protection: "figala_login" } }),
+    });
+    const off = await run(["protection", "off"], api);
+    expect(off.code).toBe(0);
+    expect(api.calls.at(-1)).toMatchObject({ method: "PATCH", path: "/v1/environments/env_9/protection", body: { protection: "none" } });
+    expect(off.out).toMatchObject({ environment: "production", protection: "none" });
+    expect((await run(["protection", "on", "--env", "pr-12"], api)).out).toMatchObject({ environment: "pr-12", protection: "figala_login" });
+    expect((await run(["protection", "status"], api)).out.environments).toHaveLength(2);
+    expect((await run(["protection", "nyitva"], api)).code).toBe(2);
+  });
+
+  it("wp: the WP-CLI command as a one-off job (www-data, checked download); eval refused; a plugin from a URL needs --yes (F14)", async () => {
+    const api = project({
+      "POST /v1/services/svc_9/jobs": () => json({ data: { id: "job_1", status: "queued" } }, 202),
+      "GET /v1/jobs/job_1/logs": () => sse([["line", { n: 1, t: "Success: Created post 5." }], ["end", { status: "succeeded", exit_code: 0 }]]),
+      "GET /v1/jobs/job_1": () => json({ data: { id: "job_1", status: "succeeded", exit_code: 0 } }),
+    });
+    const r = await run(["wp", "--", "post", "create", "--post_title=Hello", "--post_status=publish"], api);
+    expect(r.code).toBe(0);
+    const cmd = (api.of("POST", "/v1/services/svc_9/jobs")[0]!.body as { command: string }).command;
+    expect(cmd).toContain("runuser -u www-data -- php");
+    expect(cmd).toContain("'post' 'create' '--post_title=Hello'");
+    expect((await run(["wp", "--", "eval", "phpinfo();"], api)).code).toBe(2);
+    expect((await run(["wp", "--", "plugin", "install", "https://x.test/p.zip"], api)).code).toBe(2);
+    expect((await run(["wp", "--", "figala", "restore", "--last"], api)).code).toBe(2);
+    expect(cmd).toContain("figala backup --label=");
+  });
+
+  it("projects delete and buckets delete ask first (exit 2 for an agent), then delete with --yes (8. lépés, 11-13)", async () => {
+    const api = project({
+      "DELETE /v1/projects/prj_9": () => json({ data: { id: "prj_9", status: "deleted", deleted_at: "2026-11-13T10:00:00Z" } }),
+      "GET /v1/projects/prj_9/buckets": () => json({ data: [{ id: "bkt_1", name: "kepek", public: false, size_bytes: 3, status: "ready" }] }),
+      "DELETE /v1/buckets/bkt_1": () => json({ data: { id: "bkt_1", name: "kepek", status: "deleting" } }, 202),
+    });
+    const k = await run(["projects", "delete", "my-app"], api);
+    expect(k.code).toBe(2);
+    expect(k.out.error).toMatchObject({ code: "confirmation_required" });
+    expect(api.of("DELETE", "/v1/projects/prj_9")).toHaveLength(0);
+    const d = await run(["projects", "delete", "my-app", "--yes"], api);
+    expect(d.out).toMatchObject({ deleted: "my-app", id: "prj_9" });
+    expect((await run(["buckets"], api)).out.buckets).toHaveLength(1);
+    expect((await run(["buckets", "delete", "kepek"], api)).code).toBe(2);
+    const b = await run(["buckets", "delete", "kepek", "--yes"], api);
+    expect(b.out).toMatchObject({ deleted: "kepek" });
+    expect(api.of("DELETE", "/v1/buckets/bkt_1")[0]!.query.get("confirm")).toBe("kepek");
+  });
+
+  it("services delete asks first, picks the service in the given environment, and passes the API's errors on (D87)", async () => {
+    const api = project({
+      "DELETE /v1/services/svc_9": () => json({ data: { id: "svc_9", name: "web", deleted_at: "2026-11-13T10:00:00Z", volume_deleted_after: "2026-11-20T10:00:00Z" } }, 202),
+    });
+    const l = await run(["services"], api);
+    expect(l.out.services).toEqual([{ name: "web", environment: "production", type: "web", status: "live", url: "https://my-app.figala.app", id: "svc_9" }]);
+    const k = await run(["services", "delete", "web"], api);
+    expect(k.code).toBe(2);
+    expect(k.out.error).toMatchObject({ code: "confirmation_required" });
+    expect(api.of("DELETE", "/v1/services/svc_9")).toHaveLength(0);
+    expect((await run(["services", "delete", "web", "--env", "pr-12", "--yes"], api)).out.error).toMatchObject({ code: "service.not_found" });
+    const d = await run(["services", "delete", "web", "--yes"], api);
+    expect(d.out).toMatchObject({ deleted: "web", id: "svc_9", environment: "production", volume_deleted_after: "2026-11-20T10:00:00Z" });
+    expect(api.of("DELETE", "/v1/services/svc_9")[0]!.query.get("confirm")).toBe("web");
+    const dom = project({ "DELETE /v1/services/svc_9": () => json({ error: { code: "service.has_domains", message: "The service still has the domain www.example.com: remove its domains first",
+      next_step: "Remove the service's custom domains first (`figala domains remove <hostname>`, or DELETE /v1/domains/{id}), then retry.", retryable: false } }, 409) });
+    const h = await run(["services", "delete", "web", "--yes"], dom);
+    expect(h.code).not.toBe(0);
+    expect(h.out.error).toMatchObject({ code: "service.has_domains" });
+    expect(h.out.error.next_step).toContain("figala domains remove");
+  });
+
+  it("export waits until ready and downloads the parts inside the folder only", async () => {
+    let polls = 0;
+    const part = (file: string) => ({ kind: "database", name: "db", file, status: "ready", bytes: 3, error: null, download_url: `https://r2.test/${encodeURIComponent(file)}` });
+    const mk = (file: string) => project({
+      "POST /v1/projects/prj_9/export": () => json({ data: { id: "exp_1", status: "queued", parts: [] } }, 202),
+      "GET /v1/exports/exp_1": () => json({ data: { id: "exp_1", status: ++polls > 1 ? "ready" : "running", error: null, size_bytes: 3, parts: [part(file)], expires_at: "t" } }),
+      "GET /.*": () => new Response("abc"),
+    });
+    const r = await run(["export", "--download", "out"], mk("db/dump.sql.gz"));
+    expect(r.code).toBe(0);
+    expect(readFileSync(join(f.dir, "out", "db", "dump.sql.gz"), "utf8")).toBe("abc");
+    polls = 0;
+    // A name from the server that climbs out of the folder lands inside it.
+    const bad = await run(["export", "--download", "out2"], mk("../../evil.sh"));
+    expect(bad.code).toBe(0);
+    expect(existsSync(join(f.dir, "..", "evil.sh"))).toBe(false);
+    expect(readFileSync(join(f.dir, "out2", "evil.sh"), "utf8")).toBe("abc");
+    polls = 0;
+    await run(["export", "--download", "out3"], mk("/etc/evil.conf"));
+    expect(readFileSync(join(f.dir, "out3", "etc", "evil.conf"), "utf8")).toBe("abc");
+  });
+
+  it("mail: enable asks for a redeploy; an SMTP credential is shown once with a warning", async () => {
+    const api = project({
+      "PATCH /v1/projects/prj_9/mail": () => json({ data: { smtp: true, tier: "trial" }, warnings: [], requires: "redeploy" }),
+      "POST /v1/projects/prj_9/mail/smtp-credentials": () => json({ data: { id: "smtp_1", username: "u1", password: "pw", smtp_url: "smtps://u1:pw@smtp.figala.app:465" } }, 201),
+      "GET /v1/projects/prj_9/mail": () => json({ data: { smtp: true, tier: "trial", quota: { used: 3, limit: 2500 }, domains: { total: 0, active: 0 }, sandbox: true } }),
+    });
+    expect((await run(["mail", "enable"], api)).out.next_step).toMatch(/figala redeploy/);
+    expect(api.calls.at(-1)!.body).toEqual({ smtp: true });
+    const c = await run(["mail", "smtp", "create"], api);
+    expect(api.calls.at(-1)!.body).toEqual({ service_id: "svc_9" });
+    expect(c.stderr).toMatch(/shown only now/);
+    expect((await runText(["mail"], api)).stdout).toMatch(/App email: on, tier trial, 3\/2500 this month/);
+  });
+
+  it("a global option before the command", async () => {
+    const api = project();
+    const r = await runIn(f, ["--org", "org_1", "projects", "--json"], api, { FIGALA_TOKEN: "eyJ.jwt.x" });
+    expect(r.code).toBe(0);
+    expect(api.calls[0]!.org).toBe("org_1");
+  });
+});
+
+describe("rename and check-name (D97, F15 7. lépés)", () => {
+  it("rename sends the new address without the .figala.app suffix; check-name exits 1 when the name is not free", async () => {
+    const api = project({
+      "PATCH /v1/projects/prj_9": (c) => json({ data: { id: "prj_9", address: (c.body as { address: string }).address, url: "https://uj-bolt.figala.app",
+        previous_url: "https://my-app.figala.app", redirect_until: "2026-12-26T10:00:00.000Z" } }),
+      "GET /v1/names/check": (c) => json({ data: c.query.get("project") === "szabad" ? { name: "szabad", available: true, url: "https://szabad.figala.app" }
+        : { name: "paypal", available: false, reason: "brand", message: "paypal: the address would look like a brand" } }),
+    });
+    const r = await run(["rename", "Uj-Bolt.figala.app"], api);
+    expect(r.code, JSON.stringify(r.out)).toBe(0);
+    expect(api.of("PATCH", "/v1/projects/prj_9")[0]!.body).toEqual({ address: "uj-bolt" });
+    expect(r.out).toMatchObject({ project: "my-app", address: "uj-bolt", previous_url: "https://my-app.figala.app" });
+    expect((await run(["check-name", "szabad"], api)).code).toBe(0);
+    const foglalt = await run(["check-name", "paypal"], api);
+    expect([foglalt.code, foglalt.out.reason]).toEqual([1, "brand"]);
+  });
+});

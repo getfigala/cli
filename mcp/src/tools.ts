@@ -1,0 +1,238 @@
+// The Figala MCP tools (05. fejezet 5.5): names, descriptions, input schemas and hints, shared by the local server
+// (`figala mcp`, stdio, the CLI's sign-in) and the remote one (https://mcp.figala.dev/mcp, OAuth). The handlers are not
+// here: the local server calls the API, the remote one the panel's business layer.
+//
+// Rules for every tool: a title and the hints; no secret in a result (variable values, SMTP passwords, tokens, keys go to
+// the model's context and the client's log); money and deletion are not tools (a link to the panel, or the CLI); the
+// destructive ones and approving a fork's preview ask a person. The order of this list is the order of tools/list.
+import * as z from "zod/v4";
+
+export type Scope = "read" | "deploy" | "admin";
+export type Where = "local" | "remote";
+
+export interface ToolDef {
+  name: string;
+  title: string;
+  description: string;
+  input: z.ZodObject;
+  /** The OAuth scope the remote server asks for (admin ⊇ deploy ⊇ read). */
+  scope: Scope;
+  readOnly: boolean;
+  destructive?: boolean;
+  idempotent?: boolean;
+  /** Only on one of the servers (login and the local folder only locally). */
+  only?: Where;
+  /** A person approves every call (Claude Code: `anthropic/requiresUserInteraction`). */
+  human?: boolean;
+  /** The question for the confirmation; null: no confirmation for these arguments. */
+  confirm?: (args: Record<string, unknown>) => string | null;
+}
+
+const project = z.string().min(1).optional()
+  .describe("Project slug or id (list_projects shows them). Locally it defaults to the project linked to the folder (figala.toml or .figala).");
+const service = z.string().min(1).optional().describe("Service name in the project, for example web (default: the primary service)");
+const environment = z.string().min(1).optional().describe("Environment name: production (default) or a preview such as pr-12");
+const format = z.enum(["concise", "detailed"]).default("concise").describe("concise: the essentials; detailed: every field and the ids");
+
+const t = (d: ToolDef) => d;
+
+export const TOOLS: ToolDef[] = [
+  t({ name: "whoami", title: "Who am I", scope: "read", readOnly: true, idempotent: true,
+    description: "The signed-in account, the organization and the scopes. Call it first: if nobody is signed in, the local server says so and login gives the user a link.",
+    input: z.object({}) }),
+  t({ name: "login", title: "Sign in", scope: "read", readOnly: false, idempotent: true, only: "local",
+    description: "Sign in this computer's Figala CLI with a device code. The first call returns a link and a code: show the link to the user and ask them to approve. Call login again after they did; it waits up to 30 seconds for the approval and then says signed_in or still pending.",
+    input: z.object({}) }),
+  t({ name: "list_projects", title: "List projects", scope: "read", readOnly: true, idempotent: true,
+    description: "The organization's projects with their address, plan and status.",
+    input: z.object({ response_format: format }) }),
+  t({ name: "project_status", title: "Project status", scope: "read", readOnly: true, idempotent: true,
+    description: "One project: its environments and services with their addresses, the live deployment and the last deployment (with the failure code if it failed).",
+    input: z.object({ project, response_format: format }) }),
+  t({ name: "create_project", title: "Create a project", scope: "admin", readOnly: false,
+    description: "A new project with its production environment; the address is <slug>.figala.app. The default plan is free: no card, deploy right away. A paid plan needs a live subscription: without one the project is created on the free plan and the result has payment_required and checkout_url (the checkout moves this project to the requested plan): give that link to the user, money is never handled here.",
+    input: z.object({
+      name: z.string().min(1).max(100).describe("Display name"),
+      slug: z.string().optional().describe("3-24 characters [a-z0-9-], starts with a letter, no --; default: derived from the name"),
+      plan: z.enum(["free", "pro", "business", "pool"]).optional().describe("Default: free (forever free, on <name>.figala.app), or pool in a Studio or Agency organization"),
+    }) }),
+  t({ name: "validate_config", title: "Validate figala.toml", scope: "read", readOnly: true, idempotent: true,
+    description: "Check a figala.toml without deploying: every error at once, with the key path, line and column. Pass the text, or locally the folder that holds figala.toml.",
+    input: z.object({
+      config: z.string().max(65_536).optional().describe("The figala.toml text"),
+      folder: z.string().optional().describe("Local server only: the folder with figala.toml, relative to the working folder (default .)"),
+    }) }),
+  t({ name: "deploy", title: "Deploy", scope: "deploy", readOnly: false,
+    description: "Start a deployment and return at once with deployment_id; then poll deployment_status until live or failed (on failure, explain_failure). Sources: folder (local server only: the folder is packed without .env*, .git, node_modules and what .gitignore excludes), repo (the connected GitHub branch, built now; connect_git first), or template (from list_templates: a direct template deploys at once; a repository template creates a new GitHub repository). Locally without sign-in the folder deploys before sign-in: only the user can see it, and the result has claim_url for them.",
+    input: z.object({
+      project, service,
+      folder: z.string().optional().describe("Local server only: the folder to deploy, relative to the working folder (default .)"),
+      repo: z.boolean().optional().describe("true: build the head of the service's connected GitHub branch"),
+      ref: z.string().optional().describe("With repo: another branch"),
+      template: z.string().optional().describe("A template id from list_templates: a direct template deploys into the project at once (no repository); a repository template creates a GitHub repository named repo_name"),
+      repo_name: z.string().optional().describe("With a repository template: the new repository's name"),
+      redeploy: z.boolean().optional().describe("true: deploy the live version again without a build, so changed variables take effect"),
+      environment: z.string().optional().describe("The environment of the service (default production; for example pr-12)"),
+    }) }),
+  t({ name: "list_deployments", title: "List deployments", scope: "read", readOnly: true, idempotent: true,
+    description: "The service's deployments, newest first, with status, trigger and failure code; live marks the one serving now.",
+    input: z.object({ project, service, limit: z.int().min(1).max(50).default(10).describe("At most this many") }) }),
+  t({ name: "deployment_status", title: "Deployment status", scope: "read", readOnly: true, idempotent: true,
+    description: "One deployment: queued, building, migrating, starting, live, failed, cancelled, superseded or rolled_back; with failure.code when it failed, and with response_format detailed its transitions. While it is underway, pass wait_seconds 50: the call waits for the outcome, so there is no need to poll quickly.",
+    input: z.object({ deployment_id: z.string().describe("The id deploy or list_deployments returned"), response_format: format,
+      wait_seconds: z.int().min(0).max(50).optional().describe("Wait up to this long while the deployment is queued, building, migrating or starting (default 0)") }) }),
+  t({ name: "logs", title: "Read logs", scope: "read", readOnly: true, idempotent: true,
+    description: "The service's runtime log (oldest line first), or with deployment_id the build log of that deployment. Narrow with since, query and level; for older lines pass next_cursor as cursor.",
+    input: z.object({
+      project, service,
+      deployment_id: z.string().optional().describe("The build log of this deployment instead of the runtime log"),
+      since: z.string().optional().describe("30s, 15m, 2h, 7d or an RFC 3339 time (default 1h)"),
+      query: z.string().max(200).optional().describe("Lines containing this text (case-insensitive)"),
+      level: z.string().max(20).optional().describe("One level, for example error"),
+      limit: z.int().min(1).max(500).default(100),
+      cursor: z.string().optional().describe("next_cursor of the previous call (older lines)"),
+    }) }),
+  t({ name: "explain_failure", title: "Explain a failure", scope: "read", readOnly: true, idempotent: true,
+    description: "Why a deployment failed and how to fix it: the failure code, the cause found in the build or runtime log, up to five evidence lines, and the fix steps.",
+    input: z.object({ deployment_id: z.string() }) }),
+  t({ name: "add_service", title: "Add a service", scope: "deploy", readOnly: false,
+    description: "A new service in the project: web, worker, cron (with schedule and start_command), static, or image (a ready image from a public registry, deployed at once).",
+    input: z.object({
+      project, environment,
+      name: z.string().describe("1-20 characters [a-z0-9-], starts with a letter"),
+      type: z.enum(["web", "worker", "cron", "static", "image"]).default("web"),
+      start_command: z.string().max(2000).optional().describe("The start command (cron: the command it runs)"),
+      cron_schedule: z.string().max(200).optional().describe("For cron: 5-field schedule in UTC, for example 0 3 * * *"),
+      image: z.string().optional().describe("For image: the image reference, for example nginx:1.29"),
+      port: z.int().min(1).max(65535).optional(),
+    }) }),
+  t({ name: "restart_service", title: "Restart a service", scope: "deploy", readOnly: false, idempotent: true,
+    description: "Restart the service with the same version, rolling: the old instances stop after the new ones are ready.",
+    input: z.object({ project, service }) }),
+  t({ name: "scale_service", title: "Scale a service", scope: "deploy", readOnly: false, destructive: true, idempotent: true, human: true,
+    description: "Set the number of instances (0-10) without a new deployment. 0 stops the service. The plan's limit applies.",
+    input: z.object({ project, service, replicas: z.int().min(0).max(10) }),
+    confirm: (a) => (a.replicas === 0 ? "Stop the service (0 instances)? It will not answer until scaled up again." : null) }),
+  t({ name: "sleep_environment", title: "Put an environment to sleep", scope: "deploy", readOnly: false, destructive: true, idempotent: true, human: true,
+    description: "Put a preview, or the production environment of a free project, to sleep: its apps go to 0 instances and its database hibernates; the first real request wakes it. A free app also sleeps by itself after 15 minutes without real traffic. Production on a paid plan is always awake.",
+    input: z.object({ project, environment: z.string().describe("The preview (for example pr-12) or production") }),
+    confirm: (a) => `Put the environment ${String(a.environment)} to sleep?` }),
+  t({ name: "wake_environment", title: "Wake an environment", scope: "deploy", readOnly: false, idempotent: true,
+    description: "Wake a sleeping preview or free production environment, as its first request would. A paused free project (7 days without real traffic) is resumed by this too. A free app cannot stay awake: always_awake true gets the checkout link of the Pro plan (402); so does waking after the account's 750 awake hours of the month are used up.",
+    input: z.object({ project, environment: z.string().describe("The preview (for example pr-12) or production"),
+      always_awake: z.boolean().optional().describe("keep it always awake: the Pro plan (on a free project the answer is the checkout link)") }) }),
+  t({ name: "set_env", title: "Set variables", scope: "deploy", readOnly: false, idempotent: true,
+    description: "Set variables (merged; the others stay). A new variable is secret unless plain is true or it has a public prefix (NEXT_PUBLIC_, VITE_, …); values never come back. References: ${{db.DATABASE_URL}}, ${{<service>.PUBLIC_URL}}. The result says whether a redeploy or a rebuild is needed. Deleting a variable is not here (CLI or panel).",
+    input: z.object({
+      project, service, environment,
+      scope: z.enum(["service", "environment", "project"]).default("service"),
+      variables: z.record(z.string(), z.string()).describe("KEY → value"),
+      plain: z.boolean().optional().describe("Not secret: the value can be read back"),
+      build: z.boolean().optional().describe("Also available at build time"),
+    }) }),
+  t({ name: "get_env", title: "Read variables", scope: "read", readOnly: true, idempotent: true,
+    description: "The variables of a scope: the keys, the flags, and the values of the non-secret ones (a secret value never comes back).",
+    input: z.object({ project, service, environment, scope: z.enum(["service", "environment", "project"]).default("service") }) }),
+  t({ name: "add_database", title: "Add a database", scope: "deploy", readOnly: false,
+    description: "A new database in the environment, with the plan's size and daily backups: Postgres (default), or MariaDB or Valkey on Pro. The environment gets DATABASE_URL (Valkey: REDIS_URL) as a reference; redeploy the app. Returns at once; database_status shows when it is ready.",
+    input: z.object({
+      project, environment,
+      name: z.string().optional().describe("Default db; the reference is ${{<name>.DATABASE_URL}}"),
+      engine: z.enum(["postgres", "mariadb", "valkey"]).default("postgres"),
+      version: z.int().optional().describe("postgres 17 or 18 (default 18), mariadb 12, valkey 9"),
+      extensions: z.array(z.string()).max(20).optional().describe("Postgres: pgvector, pg_trgm, citext, postgis and others"),
+    }) }),
+  t({ name: "database_status", title: "Database status", scope: "read", readOnly: true, idempotent: true,
+    description: "A database: status, engine, size, the reference variable, the pooler and the backups (the earliest restorable time). Never the password. While it is being created, pass wait_seconds 50: the call waits until it is ready.",
+    input: z.object({ project, environment, database: z.string().optional().describe("Name or id (default: the only one)"),
+      wait_seconds: z.int().min(0).max(50).optional().describe("Wait up to this long while the database is being created (default 0)") }) }),
+  t({ name: "restore_database", title: "Restore a database", scope: "admin", readOnly: false,
+    description: "Restore into a NEW cluster; the database keeps running until the user swaps in the panel or the CLI (figala db swap). Postgres on Pro and up: any minute since the first backup. On the free plan: the latest state or one of the daily backups of the last 3 days (backup_id from database_status); a point in time there gets 402 with the checkout link.",
+    input: z.object({ project, environment, database: z.string().optional(),
+      target_time: z.string().optional().describe("RFC 3339 time (default: the latest state)"),
+      backup_id: z.string().optional().describe("instead of target_time: the state at the end of this base backup (database_status lists the recent ones)") }) }),
+  t({ name: "query_database", title: "Query a database", scope: "deploy", readOnly: true, idempotent: true,
+    description: "Run one read-only SQL statement on a Postgres database with parameters ($1, $2…): a read-only role in a read-only transaction, at most limit rows, 15 seconds. Writing is not possible here (the CLI's db query --write).",
+    input: z.object({ project, environment, database: z.string().optional(), sql: z.string().min(1).max(100_000),
+      params: z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])).max(100).optional(),
+      limit: z.int().min(1).max(500).default(50) }) }),
+  t({ name: "add_bucket", title: "Add file storage", scope: "deploy", readOnly: false,
+    description: "A file storage bucket (S3-compatible, in the EU) for the project; the production environment gets the S3_* variables (names only here, never the key).",
+    input: z.object({ project, name: z.string().min(1).max(20), public: z.boolean().optional().describe("Public read (default private)") }) }),
+  t({ name: "run_job", title: "Run a one-off job", scope: "deploy", readOnly: false,
+    description: "Run a command once with the image and variables of the service's live version (a seed, a migration): it waits up to wait_seconds and returns the log lines (secrets masked) and the exit code; if it is still running, call again with job_id.",
+    input: z.object({ project, service,
+      command: z.string().min(1).max(64_000).optional().describe("The command (/bin/sh -c)"),
+      job_id: z.string().optional().describe("Keep waiting for this job instead of starting one"),
+      timeout_seconds: z.int().min(10).max(3600).optional().describe("The job's own limit (default 900)"),
+      wait_seconds: z.int().min(1).max(110).default(60).describe("How long this call waits") }) }),
+  t({ name: "wordpress", title: "Run WP-CLI on a WordPress site", scope: "deploy", readOnly: false,
+    description: "Run a WP-CLI command (developer.wordpress.org/cli/commands) in a Figala Sites (WordPress) service's container, with its database and files: content (post, term, menu, comment, media), plugins and themes, options, users, search-replace, export, cache, cron, core updates. args are the words after `wp`, for example [\"post\",\"list\",\"--post_type=page\",\"--format=json\"]. Plugins' own commands work too (wp redis, wp wc, …). Not available: eval, shell, db, config, cli, package and password hashes (the site's secrets stay inside). It runs as a one-off job (usually 10-40 s) and returns the output with secrets masked; if it is still running, call again with job_id. A plugin from wordpress.org is checked first: a closed one is refused, a long unmaintained one is flagged. Installing a plugin from a URL or ZIP needs the user's confirmation. Before every change the site is backed up automatically (the database and the plugins and themes, the newest 10 kept): [\"figala\",\"backups\"] lists them, [\"figala\",\"restore\",\"--last\"] or [\"figala\",\"restore\",\"<id>\"] undoes (it saves the current state first; it needs the user's confirmation, because changes since the backup, comments and orders too, are replaced). After a content change the edge cache of the site is purged by the site itself.",
+    input: z.object({
+      project, service,
+      args: z.array(z.string().max(32_000)).min(1).max(64).optional().describe("The WP-CLI arguments after `wp` (a page's content fits in one: at most 32 000 characters each)"),
+      job_id: z.string().optional().describe("Keep waiting for an earlier call that was still running"),
+      timeout_seconds: z.int().min(10).max(900).default(300).describe("The job's time limit"),
+      wait_seconds: z.int().min(5).max(120).default(60).describe("How long this call waits for the output"),
+    }),
+    confirm: (a) => {
+      const args = (a.args as string[] | undefined) ?? [];
+      const kulso = args[0] === "plugin" && args[1] === "install" ? args.slice(2).filter((x) => !x.startsWith("--") && (/^https?:\/\//i.test(x) || /\.zip$/i.test(x))) : [];
+      if (args[0] === "figala" && args[1] === "restore") return `Restore the site to backup ${args[2] ?? "(the newest)"}? Changes since then (posts, comments, orders) are replaced; the current state is backed up first.`;
+      return kulso.length ? `Install a plugin from outside the wordpress.org directory (${kulso.join(", ")})? Its code runs on the site with full access.` : null;
+    } }),
+  t({ name: "add_domain", title: "Add a custom domain", scope: "deploy", readOnly: false,
+    description: "Attach a custom domain to a service: returns the DNS records the user sets at their DNS provider (the _figala TXT and a CNAME; for an apex domain the way that fits the provider). Then domain_status with check true. A <name>.figala.app hostname instead renames the free project's address (the old one redirects for 30 days; once every 30 days).",
+    input: z.object({ project, service, hostname: z.string().min(3).max(253),
+      apex_mode: z.enum(["cloudflare", "redirect", "serve"]).optional().describe("Only for an apex domain"),
+      migration: z.boolean().optional().describe("The domain still serves elsewhere: certificate first, then the switch") }) }),
+  t({ name: "domain_status", title: "Domain status", scope: "read", readOnly: true, idempotent: true,
+    description: "A domain's status with the reason and the records still to set; check true runs the DNS check now and waits up to 20 seconds for it.",
+    input: z.object({ project, hostname: z.string().describe("The hostname or the domain id"), check: z.boolean().optional() }) }),
+  t({ name: "connect_git", title: "Connect a GitHub repository", scope: "deploy", readOnly: false, idempotent: true,
+    description: "Connect a service to a GitHub repository: a push to the branch deploys. If the Figala Deploy app cannot see the repository, the result has github_connect_url: the user installs the app there, then call again.",
+    input: z.object({ project, service, repo: z.string().describe("owner/name"), branch: z.string().optional() }) }),
+  t({ name: "list_previews", title: "List previews", scope: "read", readOnly: true, idempotent: true,
+    description: "The project's pull request previews: status (awaiting_approval for a fork), sleeping, protection, title.",
+    input: z.object({ project }) }),
+  t({ name: "set_protection", title: "Make an app private or public", scope: "deploy", readOnly: false, idempotent: true,
+    description: "Who can open an environment's addresses: private (figala_login: only members of the project's organization, after Figala sign-in) or public (none). Templates whose first visitor becomes the admin (WordPress, Ghost, n8n, …) start private: when the user has finished the app's setup in the browser, make it public. A private production also works for an internal tool. Password protection for previews is in the CLI or the panel.",
+    input: z.object({ project, environment, protection: z.enum(["figala_login", "none"]).describe("figala_login: private to the organization; none: public") }),
+    confirm: (a) => (a.protection === "none" ? `Make ${a.environment ? String(a.environment) : "production"} public? Anyone with the address can open it; finish the app's setup first.` : null) }),
+  t({ name: "approve_preview", title: "Approve a fork's preview", scope: "deploy", readOnly: false, human: true,
+    description: "Approve the preview of a pull request from a fork: then its code builds and runs (without secrets). A person decides; it needs a signed-in user, not an API token.",
+    input: z.object({ project, preview: z.string().describe("The pull request number or the preview name, for example 12 or pr-12") }),
+    confirm: (a) => `Run the code of pull request ${String(a.preview)} from a fork?` }),
+  t({ name: "rollback", title: "Roll back", scope: "deploy", readOnly: false, destructive: true, idempotent: true, human: true,
+    description: "Roll the service back to an earlier live deployment (default: the one before the live one): image, settings and variables together, without a rebuild. The database does not roll back.",
+    input: z.object({ project, service, deployment_id: z.string().optional().describe("The earlier deployment (list_deployments)") }),
+    confirm: (a) => `Roll back ${a.service ? String(a.service) : "the service"}${a.deployment_id ? ` to ${String(a.deployment_id)}` : " to the previous version"}?` }),
+  t({ name: "list_templates", title: "List templates", scope: "read", readOnly: true, idempotent: true,
+    description: "The templates deploy can start from (template: <id>).", input: z.object({}) }),
+  t({ name: "export_project", title: "Export a project", scope: "admin", readOnly: false,
+    description: "Export the whole project (EU Data Act, free): database dumps, volumes, file list, variables with secrets, figala.toml. Returns export_id; call again with export_id for the status and, when ready, one-hour download links.",
+    input: z.object({ project, export_id: z.string().optional().describe("An earlier export: its status and parts instead of a new export") }) }),
+  t({ name: "mail_setup", title: "Set up app email", scope: "deploy", readOnly: false, idempotent: true,
+    description: "Turn app email on or off for the project (each service gets SMTP_URL), and optionally add a sending domain: the result has the domain's three CNAMEs for the user's DNS. Returns the status and the monthly limit.",
+    input: z.object({ project, enabled: z.boolean().optional(), domain: z.string().optional().describe("The sending domain's root, for example shop.example") }) }),
+  t({ name: "create_smtp_credential", title: "Create an SMTP credential", scope: "admin", readOnly: false,
+    description: "A manual SMTP credential for a service. The password is not returned: services get ${{mail.SMTP_URL}} automatically; for outside use the user sees it once in the panel or the CLI (figala mail smtp create).",
+    input: z.object({ project, service }) }),
+  t({ name: "mail_log", title: "App email log", scope: "read", readOnly: true, idempotent: true,
+    description: "The sending log of the last 30 days, newest first: recipient, Message-ID, status (without subject and content).",
+    input: z.object({ project, recipient: z.string().optional(), status: z.string().optional(), limit: z.int().min(1).max(200).default(50) }) }),
+  t({ name: "mail_suppressions", title: "Suppressed addresses", scope: "read", readOnly: true, idempotent: true,
+    description: "Addresses the gate refuses (bounced, complained). Removing one is not here (CLI or panel).",
+    input: z.object({ project, limit: z.int().min(1).max(200).default(50) }) }),
+  t({ name: "mail_dns_status", title: "Sending domain records", scope: "read", readOnly: true, idempotent: true,
+    description: "A sending domain's state and its records (three CNAMEs and DMARC), each with what DNS shows now.",
+    input: z.object({ project, domain: z.string().describe("The sending domain's root") }) }),
+];
+
+export const INSTRUCTIONS = [
+  "Figala is a European app platform: these tools deploy apps with databases, domains and email, read logs and roll back.",
+  "Start with whoami (locally: if nobody is signed in, deploy still works for a folder before sign-in, or login gives the user a link).",
+  "Deployments are asynchronous: deploy returns deployment_id, then call deployment_status with wait_seconds 50 until it is live or failed; on failure call explain_failure and fix the code.",
+  "Results never contain secrets. Money (plans, payment) and deleting are not tools: the result gives the user a link to the panel, deletion is in the CLI or the panel.",
+  "Errors carry next_step: follow it before asking the user.",
+].join(" ");

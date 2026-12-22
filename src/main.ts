@@ -1,0 +1,392 @@
+// The `figala` command: arguments, output mode, and exit codes (0 ok, 1 error, 2 usage, 3 sign-in needed).
+//
+// - Output: text for people; JSON on stdout with --json, and by default when an agent runs us (AI_AGENT, CLAUDECODE,
+//   CURSOR_AGENT, CODEX_*, …). FIGALA_OUTPUT=text|json overrides the default. Progress and messages go to stderr.
+// - Never a prompt without a person at a terminal: under an agent, in CI, without a TTY, or with --no-input.
+// - `figala help --json` describes every command and flag for agents.
+import { readFileSync } from "node:fs";
+import { parseArgs, type ParseArgsConfig } from "node:util";
+import { Api } from "./api.ts";
+import { type Ctx, makeCtx } from "./context.ts";
+import { claim } from "./commands/claim.ts";
+import { deploy } from "./commands/deploy.ts";
+import { logs } from "./commands/logs.ts";
+import { buckets } from "./commands/buckets.ts";
+import { db } from "./commands/db.ts";
+import { domains } from "./commands/domains.ts";
+import { envList, envPull, envPush, envSet, envUnset } from "./commands/env.ts";
+import { checkNameCmd, renameCmd } from "./commands/rename.ts";
+import { resumeCmd } from "./commands/resume.ts";
+import { exportCmd } from "./commands/export.ts";
+import { jobList, jobLogs, jobRun, jobStatus } from "./commands/job.ts";
+import { mail } from "./commands/mail.ts";
+import { previews } from "./commands/previews.ts";
+import { protection } from "./commands/protection.ts";
+import { wp } from "./commands/wp.ts";
+import { run } from "./commands/run.ts";
+import { runMcp } from "./mcp.ts";
+import { init, link, open, orgs, projects, status, whoami } from "./commands/project.ts";
+import { deployments, redeploy, restart, rollback, scale } from "./commands/service.ts";
+import { services } from "./commands/services.ts";
+import { gitConnect, templates } from "./commands/source.ts";
+import { login, logout } from "./login.ts";
+import { CliError, EXIT, interactive, isAgent, makeOut, type Out, reportError, UsageError } from "./output.ts";
+
+declare const __FIGALA_VERSION__: string | undefined;
+export const VERSION: string = typeof __FIGALA_VERSION__ === "string" ? __FIGALA_VERSION__
+  : (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+
+type Opt = { type: "string" | "boolean"; short?: string; multiple?: boolean; desc: string };
+type Values = Record<string, string | boolean | string[] | undefined>;
+/** `tail`: everything after `--` (a command to run, or the arguments of a database client), never parsed as options. */
+interface Command { summary: string; usage: string; options: Record<string, Opt>; run(ctx: Ctx, v: Values, args: string[], tail: string[]): Promise<number> }
+
+const GLOBAL: Record<string, Opt> = {
+  json: { type: "boolean", desc: "JSON on stdout (the default for agents)" },
+  api: { type: "string", desc: "API address (default https://api.figala.dev, or FIGALA_API_URL)" },
+  org: { type: "string", desc: "organization id or slug for this call (or FIGALA_ORG)" },
+  "no-input": { type: "boolean", desc: "never prompt or open a browser" },
+  yes: { type: "boolean", short: "y", desc: "confirm a destructive step (an agent asks the user first)" },
+  help: { type: "boolean", short: "h", desc: "help for the command" },
+  version: { type: "boolean", short: "v", desc: "the version" },
+};
+
+const num = (v: unknown, name: string, dflt: number) => {
+  if (v === undefined) return dflt;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) throw new UsageError(`--${name} takes a positive number`);
+  return n;
+};
+const str = (v: unknown) => (typeof v === "string" ? v : undefined);
+const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : typeof v === "string" ? [v] : []);
+const opt = (n: unknown, name: string) => (n === undefined ? undefined : num(n, name, 0));
+const TARGET: Record<string, Opt> = {
+  project: { type: "string", desc: "project slug or id (default: the linked one)" },
+  service: { type: "string", desc: "service name (default: the primary one)" },
+};
+const WAIT: Record<string, Opt> = {
+  "no-wait": { type: "boolean", desc: "return without waiting" },
+  timeout: { type: "string", desc: "seconds to wait (default 900)" },
+};
+const target = (v: Values) => ({ project: str(v.project), service: str(v.service) });
+const wait = (v: Values) => ({ wait: !v["no-wait"], timeoutSec: num(v.timeout, "timeout", 900) });
+
+const COMMANDS: Record<string, Command> = {
+  login: {
+    summary: "Sign in (device code; for an agent it prints a link for the user and exits with 3)",
+    usage: "figala login [--continue] [--with-token < token.txt] [--no-browser]",
+    options: {
+      continue: { type: "boolean", desc: "wait for the approval of the sign-in started before" },
+      "with-token": { type: "boolean", desc: "read an fgl_ API token from stdin" },
+      "no-browser": { type: "boolean", desc: "do not open the browser" },
+      timeout: { type: "string", desc: "seconds to wait for the approval (default 900)" },
+    },
+    run: (ctx, v) => login({ api: new Api({ base: ctx.apiBase, auth: { kind: "none" }, userAgent: ctx.userAgent, fetch: ctx.fetch }), apiBase: ctx.apiBase, env: ctx.env,
+      store: ctx.store, out: ctx.out, interactive: ctx.interactive, fetch: ctx.fetch, userAgent: ctx.userAgent, sleep: ctx.sleep, readStdin: ctx.readStdin },
+      { continue: !!v.continue, withToken: !!v["with-token"], noBrowser: !!v["no-browser"], timeoutSec: num(v.timeout, "timeout", 900) }),
+  },
+  logout: { summary: "Sign out and remove the stored credentials", usage: "figala logout", options: {}, run: (ctx) => logout(ctx) },
+  whoami: { summary: "Who is signed in, in which organization, with which scopes", usage: "figala whoami", options: {}, run: (ctx) => whoami(ctx) },
+  orgs: { summary: "List the organizations, or set the default one", usage: "figala orgs [use <slug|id>]", options: {}, run: (ctx, _v, a) => orgs(ctx, a[0], a[1]) },
+  projects: { summary: "List the organization's projects; delete one (asks first; restorable for 7 days), list and restore deleted ones, or erase one permanently",
+    usage: "figala projects [delete <project> [--erase-now] --yes | deleted | restore <project> | erase <project> --yes]",
+    options: { "erase-now": { type: "boolean", desc: "with delete: erase permanently at once, without the 7-day restore period" } },
+    run: (ctx, v, a) => projects(ctx, a, { yes: !!v.yes, eraseNow: !!v["erase-now"] }) },
+  services: { summary: "The project's services; delete one (asks first; restorable with its volume for 7 days), list and restore deleted ones", usage: "figala services [list | delete <name> --yes | deleted | restore <name>] [--env <environment>]",
+    options: { project: TARGET.project!, env: { type: "string", desc: "environment name (default: production)" } },
+    run: (ctx, v, a) => services(ctx, a, { project: str(v.project), env: str(v.env), yes: !!v.yes }) },
+  buckets: { summary: "File storage: list, delete (asks first, permanent); create it in figala.toml", usage: "figala buckets [list | delete <name> --yes]",
+    options: { project: TARGET.project! }, run: (ctx, v, a) => buckets(ctx, a, { project: str(v.project), yes: !!v.yes }) },
+  init: {
+    summary: "Write figala.toml from what the folder looks like (no API call)",
+    usage: "figala init [--name <name>] [--force]",
+    options: { name: { type: "string", desc: "project name (default: from package.json or the folder)" }, force: { type: "boolean", desc: "overwrite figala.toml" } },
+    run: (ctx, v) => init(ctx, { name: str(v.name), force: !!v.force }),
+  },
+  link: { summary: "Link this folder to a project", usage: "figala link [<project slug or id>]", options: {}, run: (ctx, _v, a) => link(ctx, a[0]) },
+  status: {
+    summary: "The project's services and their deployments (before sign-in: the sandbox)",
+    usage: "figala status [--project <p>]",
+    options: { project: { type: "string", desc: "project slug or id (default: the linked one)" } },
+    run: (ctx, v) => status(ctx, { project: str(v.project) }),
+  },
+  deploy: {
+    summary: "Upload the folder, build and deploy it; waits until it is live (works without an account)",
+    usage: "figala deploy [<folder>] [--project <p>] [--service <s>] [--env <environment>] [--plan free|pro|business] [--no-wait] [--timeout <s>]",
+    options: {
+      project: { type: "string", desc: "project slug or id (created when missing)" },
+      service: { type: "string", desc: "service name (default: the primary one)" },
+      plan: { type: "string", desc: "plan of a new project (default free; pool in a Studio or Agency organization)" },
+      env: { type: "string", desc: "the environment (default production; for example pr-12)" },
+      "no-wait": { type: "boolean", desc: "return once the deployment is queued" },
+      timeout: { type: "string", desc: "seconds to wait (default 900)" },
+    },
+    run: (ctx, v, a) => deploy(ctx, { dir: a[0], project: str(v.project), service: str(v.service), plan: str(v.plan), env: str(v.env), wait: !v["no-wait"], timeoutSec: num(v.timeout, "timeout", 900) }),
+  },
+  claim: {
+    summary: "The link for the user to claim a deployment made before sign-in",
+    usage: "figala claim [--status | --wait] [--timeout <s>]",
+    options: {
+      status: { type: "boolean", desc: "only the state (active, claimed, expired)" },
+      wait: { type: "boolean", desc: "wait until the user claimed it" },
+      timeout: { type: "string", desc: "seconds to wait with --wait (default 900)" },
+      "no-browser": { type: "boolean", desc: "do not open the browser" },
+    },
+    run: (ctx, v) => claim(ctx, { status: !!v.status, wait: !!v.wait, timeoutSec: num(v.timeout, "timeout", 900), noBrowser: !!v["no-browser"] }),
+  },
+  logs: {
+    summary: "The service's log, or the build log with --build",
+    usage: "figala logs [--service <s>] [--since 1h] [-q <text>] [--level <l>] [--limit <n>] [-f] | figala logs --build [<build id>] [-f]",
+    options: {
+      project: { type: "string", desc: "project slug or id" },
+      service: { type: "string", desc: "service name (default: the primary one)" },
+      since: { type: "string", desc: "30s, 15m, 2h, 7d or a date" },
+      query: { type: "string", short: "q", desc: "lines containing this text" },
+      level: { type: "string", desc: "one level (error, warn, info, …)" },
+      limit: { type: "string", desc: "at most this many lines" },
+      follow: { type: "boolean", short: "f", desc: "follow; with --json one JSON object per line" },
+      build: { type: "boolean", desc: "the build log (of the given build, or of the last deployment)" },
+    },
+    run: (ctx, v, a) => logs(ctx, { project: str(v.project), service: str(v.service), since: str(v.since), q: str(v.query), level: str(v.level),
+      limit: v.limit === undefined ? undefined : num(v.limit, "limit", 100), follow: !!v.follow, build: v.build ? (a[0] ?? true) : undefined }),
+  },
+  open: {
+    summary: "Open the app in the browser (agents and --print: only print the address)",
+    usage: "figala open [--project <p>] [--print]",
+    options: { project: { type: "string", desc: "project slug or id" }, print: { type: "boolean", desc: "only print the address" } },
+    run: (ctx, v) => open(ctx, { project: str(v.project), print: !!v.print }),
+  },
+  env: {
+    summary: "Variables: list, set (secrets from stdin), unset, pull, push",
+    usage: "figala env [list | set KEY=VALUE … | set KEY --stdin | unset KEY … | pull [file] | push [file]] [--plain | --secret] [--build] [--scope service|environment|project|org]",
+    options: {
+      ...TARGET,
+      scope: { type: "string", desc: "service (default), environment, project or org" },
+      env: { type: "string", desc: "environment name for --scope environment (default production)" },
+      secret: { type: "boolean", desc: "secret (the default, except NEXT_PUBLIC_, VITE_ and other public prefixes): the value never comes back" },
+      plain: { type: "boolean", desc: "not secret: the value can be read back and pulled" },
+      build: { type: "boolean", desc: "also available at build time" },
+      stdin: { type: "boolean", desc: "set: read the value from stdin" },
+      force: { type: "boolean", desc: "pull: overwrite the file" },
+    },
+    run: (ctx, v, a) => {
+      const f = { ...target(v), scope: str(v.scope), env: str(v.env), secret: !!v.secret, plain: !!v.plain, build: !!v.build, stdin: !!v.stdin, force: !!v.force };
+      const [sub, ...rest] = a;
+      if (!sub || sub === "list") return envList(ctx, f);
+      if (sub === "set") return envSet(ctx, rest, f, ctx.readStdin);
+      if (sub === "unset") return envUnset(ctx, rest, f);
+      if (sub === "pull") return envPull(ctx, rest[0], f);
+      if (sub === "push") return envPush(ctx, rest[0], f);
+      throw new UsageError("usage: figala env [list | set | unset | pull | push]");
+    },
+  },
+  deployments: { summary: "The service's deployments, newest first", usage: "figala deployments [--service <s>]", options: { ...TARGET }, run: (ctx, v) => deployments(ctx, target(v)) },
+  redeploy: {
+    summary: "Deploy the live version again, without a build (new variables take effect)",
+    usage: "figala redeploy [--service <s>] [--no-wait]", options: { ...TARGET, ...WAIT }, run: (ctx, v) => redeploy(ctx, { ...target(v), ...wait(v) }),
+  },
+  rollback: {
+    summary: "Back to an earlier live deployment (default: the one before); asks first",
+    usage: "figala rollback [<deployment id>] [--yes] [--no-wait]", options: { ...TARGET, ...WAIT }, run: (ctx, v, a) => rollback(ctx, a[0], { ...target(v), ...wait(v), yes: !!v.yes }),
+  },
+  restart: { summary: "Restart with the same version, rolling", usage: "figala restart [--service <s>]", options: { ...TARGET }, run: (ctx, v) => restart(ctx, target(v)) },
+  scale: { summary: "Number of instances 0-10 (0 stops the service; asks first)", usage: "figala scale <n> [--service <s>]", options: { ...TARGET }, run: (ctx, v, a) => scale(ctx, a[0], { ...target(v), yes: !!v.yes }) },
+  wp: {
+    summary: "WP-CLI on a Figala Sites (WordPress) service, in a one-off job",
+    usage: "figala wp [--service <s>] [--timeout <s>] [--yes] -- <WP-CLI arguments>",
+    options: { ...TARGET, ...WAIT, yes: { type: "boolean", desc: "confirm installing a plugin from a URL or ZIP" } },
+    run: (ctx, v, a, tail) => wp(ctx, tail.length ? tail : a, { ...target(v), timeoutSec: opt(v.timeout, "timeout"), wait: !v["no-wait"], follow: false, yes: !!v.yes }),
+  },
+  job: {
+    summary: "One-off jobs with the live version's image and variables",
+    usage: "figala job run [--timeout <s>] [--no-wait] -- <command…> | figala job list | figala job logs <id> [-f] | figala job status <id>",
+    options: { ...TARGET, ...WAIT, follow: { type: "boolean", short: "f", desc: "logs: follow until the job ends" } },
+    run: (ctx, v, a, tail) => {
+      const f = { ...target(v), timeoutSec: opt(v.timeout, "timeout"), wait: !v["no-wait"], follow: !!v.follow };
+      const [sub, ...rest] = a;
+      if (sub === "run") return jobRun(ctx, tail.length ? tail : rest, f);
+      if (!sub || sub === "list") return jobList(ctx, f);
+      if (sub === "logs") return jobLogs(ctx, rest[0], f);
+      if (sub === "status") return jobStatus(ctx, rest[0]);
+      throw new UsageError("usage: figala job [run -- <command> | list | logs <id> | status <id>]");
+    },
+  },
+  domains: {
+    summary: "Custom domains: add (prints the records to set), status, verify, mode, remove",
+    usage: "figala domains [list | add <hostname> | status <h> | verify <h> | mode <h> redirect|serve | remove <h>] [--apex-mode m] [--migration]",
+    options: { ...TARGET, "apex-mode": { type: "string", desc: "apex domain: cloudflare, redirect or serve" }, migration: { type: "boolean", desc: "the domain still lives elsewhere: certificate before the switch" } },
+    run: (ctx, v, a) => domains(ctx, a[0], a.slice(1), { ...target(v), apexMode: str(v["apex-mode"]), migration: !!v.migration, yes: !!v.yes }),
+  },
+  db: {
+    summary: "Databases: create, status, query, connect and shell through a tunnel, backups, restore and swap, CA, pooler, public access, delete",
+    usage: "figala db [list | create | status [name] | query [name] \"<sql>\" | connect [name] [--port n] | shell [name] [-- client args] | backups | restore [--to <time>] | restores | swap <id> | ca | pool on|off | public on|off | delete <name>]",
+    options: {
+      ...TARGET, ...WAIT,
+      env: { type: "string", desc: "environment name (default production)" },
+      name: { type: "string", desc: "create: the name (default db)" },
+      engine: { type: "string", desc: "create: postgres (default), mariadb or valkey" },
+      version: { type: "string", desc: "create: the major version" },
+      extension: { type: "string", multiple: true, desc: "create: an extension (repeatable)" },
+      param: { type: "string", multiple: true, desc: "query: the value of $1, $2, … (repeatable)" },
+      limit: { type: "string", desc: "query: at most this many rows" },
+      write: { type: "boolean", desc: "query: a writing statement (admin; asks first)" },
+      to: { type: "string", desc: "restore: the point in time (RFC 3339; Pro and up)" },
+      backup: { type: "string", desc: "restore: the id of a base backup (figala db backups); on the free plan this or the latest state" },
+      out: { type: "string", desc: "ca: the file (default <name>-ca.pem)" },
+      allow: { type: "string", multiple: true, desc: "public on: an allowed CIDR (repeatable)" },
+      port: { type: "string", desc: "connect: the local port (default: a free one)" },
+      "show-password": { type: "boolean", desc: "connect: print the password (always for a person at a terminal)" },
+    },
+    run: (ctx, v, a, tail) => db(ctx, a[0], a.slice(1), { ...target(v), ...wait(v), env: str(v.env), name: str(v.name), engine: str(v.engine), version: str(v.version),
+      extension: list(v.extension), param: list(v.param), limit: opt(v.limit, "limit"), write: !!v.write, to: str(v.to), backup: str(v.backup), out: str(v.out), allow: list(v.allow), yes: !!v.yes,
+      port: opt(v.port, "port"), showPassword: !!v["show-password"] }, tail),
+  },
+  git: {
+    summary: "Connect the service to a GitHub repository: a push deploys",
+    usage: "figala git connect <owner/repo> [--branch <branch>]",
+    options: { ...TARGET, branch: { type: "string", desc: "the branch (default: the repository's default)" } },
+    run: (ctx, v, a) => {
+      if (a[0] !== "connect") throw new UsageError("usage: figala git connect <owner/repo> [--branch <branch>]");
+      return gitConnect(ctx, a[1], { ...target(v), branch: str(v.branch) });
+    },
+  },
+  templates: {
+    summary: "Templates: list, or deploy one (direct templates at once; repository templates as a new GitHub repository)",
+    usage: "figala templates [list | deploy <id> [--repo <name> [--owner <account>] [--public]]]",
+    options: { project: TARGET.project!, repo: { type: "string", desc: "deploy, repository templates: the new repository's name" }, owner: { type: "string", desc: "deploy: the GitHub account" },
+      public: { type: "boolean", desc: "deploy: a public repository (default private)" }, "service-name": { type: "string", desc: "deploy: the service name (default web)" } },
+    run: (ctx, v, a) => templates(ctx, a[0], a.slice(1), { project: str(v.project), repo: str(v.repo), owner: str(v.owner), public: !!v.public, serviceName: str(v["service-name"]) }),
+  },
+  protection: {
+    summary: "Who can open the app: private to the organization (on) or public (off)",
+    usage: "figala protection [status | on | off] [--env <name>]",
+    options: { project: TARGET.project!, env: { type: "string", desc: "environment name (default: production)" } },
+    run: (ctx, v, a) => protection(ctx, a[0], { project: str(v.project), env: str(v.env) }),
+  },
+  previews: {
+    summary: "Pull request previews: list, approve a fork's, sleep, wake, protect",
+    usage: "figala previews [list | approve <pr> | sleep <pr> | wake <pr> | protect [<pr>] none|password|figala_login [--stdin]]",
+    options: { project: TARGET.project!, stdin: { type: "boolean", desc: "protect password: read the password from stdin" } },
+    run: (ctx, v, a) => previews(ctx, a[0], a.slice(1), { project: str(v.project), stdin: !!v.stdin }, ctx.readStdin),
+  },
+  resume: {
+    summary: "Resume a paused free project (7 days without real traffic pause it): it runs again and wakes now",
+    usage: "figala resume [--project <p>]",
+    options: { project: TARGET.project! },
+    run: (ctx, v) => resumeCmd(ctx, { project: str(v.project) }),
+  },
+  rename: {
+    summary: "Change a free project's address (<name>.figala.app): the old one redirects for 30 days; once every 30 days",
+    usage: "figala rename <name> [--project <p>]",
+    options: { project: TARGET.project! },
+    run: (ctx, v, a) => renameCmd(ctx, a[0], { project: str(v.project) }),
+  },
+  "check-name": {
+    summary: "Whether a name is free for a project and its address (<name>.figala.app)",
+    usage: "figala check-name <name>",
+    options: {},
+    run: (ctx, _v, a) => checkNameCmd(ctx, a[0]),
+  },
+  export: {
+    summary: "Export the whole project (EU Data Act): databases, volumes, files, variables",
+    usage: "figala export [--download <dir>] [--no-wait] | figala export status <id> [--download <dir>] | figala export list",
+    options: { project: TARGET.project!, ...WAIT, download: { type: "string", desc: "save the parts into this folder" } },
+    run: (ctx, v, a) => exportCmd(ctx, a[0], a.slice(1), { project: str(v.project), ...wait(v), download: str(v.download) }),
+  },
+  mcp: {
+    summary: "The local MCP server on stdio, for Claude Code, Codex, Cursor and VS Code (the tools of figala.dev/docs/mcp)",
+    usage: "figala mcp   (in the client's settings: command figala, args [\"mcp\"])",
+    options: {},
+    run: async (ctx) => runMcp(ctx.options, VERSION),
+  },
+  run: {
+    summary: "Run a local command with the service's variables; the databases through local tunnels",
+    usage: "figala run [--service <s>] [--no-tunnel] -- <command…>",
+    options: { ...TARGET, "no-tunnel": { type: "boolean", desc: "keep the database addresses as they are (no tunnels)" } },
+    run: (ctx, v, a, tail) => run(ctx, tail.length ? tail : a, { ...target(v), tunnel: !v["no-tunnel"] }),
+  },
+  mail: {
+    summary: "App email: status, enable, sending domains, SMTP credentials, log, stats, suppressions",
+    usage: "figala mail [status | enable | disable | domains [add|status|remove <name>] | smtp [create|revoke <id>] | log | stats | suppressions [remove <address>]]",
+    options: { ...TARGET, recipient: { type: "string", desc: "log: one recipient" }, status: { type: "string", desc: "log: one status" },
+      limit: { type: "string", desc: "log, suppressions: at most this many" }, days: { type: "string", desc: "stats: this many days" } },
+    run: (ctx, v, a) => mail(ctx, a[0], a.slice(1), { ...target(v), recipient: str(v.recipient), status: str(v.status), limit: opt(v.limit, "limit"), days: opt(v.days, "days"), yes: !!v.yes }),
+  },
+};
+
+function helpData() {
+  return {
+    name: "figala", version: VERSION,
+    commands: Object.entries(COMMANDS).map(([name, c]) => ({ name, summary: c.summary, usage: c.usage,
+      options: Object.entries(c.options).map(([k, o]) => ({ flag: `--${k}`, ...(o.short ? { short: `-${o.short}` } : {}), takes_value: o.type === "string", description: o.desc })) })),
+    global_options: Object.entries(GLOBAL).map(([k, o]) => ({ flag: `--${k}`, ...(o.short ? { short: `-${o.short}` } : {}), takes_value: o.type === "string", description: o.desc })),
+    exit_codes: { "0": "success", "1": "error (the JSON error has code, next_step, retryable)", "2": "usage error", "3": "sign-in needed (next_step says how)" },
+    environment: {
+      FIGALA_TOKEN: "an fgl_ API token (CI), an OAuth access token, or an fsb_ sandbox token; never stored",
+      FIGALA_API_URL: "the API address", FIGALA_ORG: "the organization", FIGALA_OUTPUT: "text or json",
+      FIGALA_CONFIG_DIR: "where config.json and, without a keychain, credentials.json live", FIGALA_NO_INPUT: "1: never prompt",
+    },
+  };
+}
+
+function helpText(cmd?: string) {
+  if (cmd && COMMANDS[cmd]) {
+    const c = COMMANDS[cmd]!;
+    const opts = Object.entries(c.options).map(([k, o]) => `  ${o.short ? `-${o.short}, ` : "    "}--${k}${o.type === "string" ? " <value>" : ""}`.padEnd(30) + o.desc);
+    return [c.summary, "", `usage: ${c.usage}`, ...(opts.length ? ["", "options:", ...opts] : [])].join("\n");
+  }
+  const w = Math.max(...Object.keys(COMMANDS).map((k) => k.length)) + 2;
+  return [
+    `figala ${VERSION}: deploy apps with databases and domains on Figala, the European app platform.`, "",
+    "usage: figala <command> [options]", "",
+    "commands:", ...Object.entries(COMMANDS).map(([k, c]) => `  ${k.padEnd(w)}${c.summary}`), "",
+    "global options:", ...Object.entries(GLOBAL).map(([k, o]) => `  ${o.short ? `-${o.short}, ` : "    "}--${k}${o.type === "string" ? " <value>" : ""}`.padEnd(30) + o.desc), "",
+    "exit codes: 0 ok, 1 error, 2 usage, 3 sign-in needed. Agents: `figala help --json`.",
+  ].join("\n");
+}
+
+export interface MainIo { stdout?: (s: string) => void; stderr?: (s: string) => void; fetch?: typeof fetch; sleep?: (ms: number) => Promise<void>; cwd?: string;
+  tty?: { in: boolean; out: boolean }; readStdin?: () => Promise<string>; stopped?: () => Promise<void> }
+
+export async function main(fullArgv: string[], env: NodeJS.ProcessEnv = process.env, io: MainIo = {}): Promise<number> {
+  const dd = fullArgv.indexOf("--");
+  const argv = dd >= 0 ? fullArgv.slice(0, dd) : fullArgv;
+  const tail = dd >= 0 ? fullArgv.slice(dd + 1) : [];
+  // The command is the first positional argument; the global options (--org x, --api x) may come before it.
+  let name: string | undefined;
+  try {
+    const globals = Object.fromEntries(Object.entries(GLOBAL).map(([k, o]) => [k, { type: o.type, ...(o.short ? { short: o.short } : {}) }])) as ParseArgsConfig["options"];
+    name = parseArgs({ args: argv, options: globals, allowPositionals: true, strict: false }).positionals[0];
+  } catch { name = argv.find((a) => !a.startsWith("-")); }
+  const cmd = name ? COMMANDS[name] : undefined;
+  const jsonDefault = env.FIGALA_OUTPUT === "json" || (env.FIGALA_OUTPUT !== "text" && isAgent(env));
+  let out: Out = makeOut({ json: jsonDefault || argv.includes("--json"), ...(io.stdout ? { stdout: io.stdout } : {}), ...(io.stderr ? { stderr: io.stderr } : {}) });
+  try {
+    const options = Object.fromEntries(Object.entries({ ...GLOBAL, ...(cmd?.options ?? {}) }).map(([k, o]) => [k, { type: o.type, ...(o.short ? { short: o.short } : {}), ...(o.multiple ? { multiple: true } : {}) }])) as ParseArgsConfig["options"];
+    let parsed;
+    try {
+      parsed = parseArgs({ args: argv, options, allowPositionals: true, strict: true });
+    } catch (e) {
+      throw new UsageError(`${(e as Error).message.split("\n")[0]}${name ? `; see \`figala ${name} --help\`` : ""}`);
+    }
+    const v = parsed.values as Values;
+    const pos = parsed.positionals;
+    out = makeOut({ json: jsonDefault || !!v.json, ...(io.stdout ? { stdout: io.stdout } : {}), ...(io.stderr ? { stderr: io.stderr } : {}) });
+    // A command's own --version (db create --version 17) is its option, not the CLI's version (27th probe, 11-12).
+    if ((v.version && !cmd?.options?.version) || name === "version") { out.result({ version: VERSION }, VERSION); return EXIT.ok; }
+    if (!name || name === "help" || v.help) {
+      const which = name === "help" ? pos[1] : name;
+      if (which && !COMMANDS[which]) throw new UsageError(`unknown command ${which}`);
+      out.result(which ? helpData().commands.find((c) => c.name === which) : helpData(), helpText(which));
+      return EXIT.ok;
+    }
+    if (!cmd) throw new CliError(`unknown command ${name}`, EXIT.usage, { code: "usage.unknown_command", commands: Object.keys(COMMANDS), next_step: "Run `figala help`." });
+    const ctx = makeCtx({ env, out, interactive: !v["no-input"] && interactive(env, io.tty), apiFlag: str(v.api), orgFlag: str(v.org), version: VERSION,
+      ...(io.cwd ? { cwd: io.cwd } : {}), ...(io.fetch ? { fetch: io.fetch } : {}), ...(io.sleep ? { sleep: io.sleep } : {}), ...(io.readStdin ? { readStdin: io.readStdin } : {}), ...(io.stopped ? { stopped: io.stopped } : {}) });
+    return await cmd.run(ctx, v, pos.slice(1), tail);
+  } catch (e) {
+    const err = e instanceof CliError ? e : new CliError((e as Error)?.message ?? String(e), EXIT.error, { code: "internal" });
+    reportError(out, err);
+    return err.exit;
+  }
+}

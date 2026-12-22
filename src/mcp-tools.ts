@@ -1,0 +1,468 @@
+// The tool handlers that work through the Figala API alone (05. fejezet 5.5): the local server (`figala mcp`, mcp.ts) adds
+// the folder and the sign-in to them, the remote one (in the panel, https://mcp.figala.dev/mcp) runs them with an
+// in-process API. The handlers reach the outside only through the context (`Ctx`): the remote one has no folder, link,
+// sandbox or keychain, and its API never leaves the panel process.
+import { bovitmenyJegyzek, bovitmenyTelepites, WpHiba, wpEllenoriz, wpParancs, type Handler } from "@figala/mcp";
+import { Api, apiError } from "./api.ts";
+import { type Ctx, currentProject, defaultPlan, listProjects, overview, pickEnvironment, pickService, signedIn } from "./context.ts";
+import { sinceToIso } from "./commands/logs.ts";
+import { suggestProjectName } from "./detect.ts";
+import { CliError, EXIT } from "./output.ts";
+
+export type A = Record<string, any>;
+
+/** Values that must not reach the model: dropped wherever they appear. */
+const SECRET = /^(password|secret|secret_access_key|token|agent_token|smtp_url|api_key|access_token|refresh_token)$/i;
+export function noSecrets<T>(v: T): T {
+  if (Array.isArray(v)) return v.map(noSecrets) as T;
+  // Only a string value is a secret: `secret: true` (a variable's flag) stays.
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).filter(([k, x]) => !(SECRET.test(k) && typeof x === "string")).map(([k, x]) => [k, noSecrets(x)])) as T;
+  return v;
+}
+
+/** Signed in, else the sandbox of this folder (read tools work with it), else sign-in needed. */
+export async function anyApi(ctx: Ctx): Promise<Api> {
+  const api = await ctx.api();
+  if (api.auth.kind !== "none") return api;
+  const s = ctx.sandboxApi();
+  if (s) return s;
+  throw needSignIn();
+}
+export const needSignIn = () => new CliError("not signed in", EXIT.login, { code: "auth.required",
+  next_step: "Call the login tool and give the user its link; or deploy a folder, which works before sign-in." });
+
+async function target(ctx: Ctx, a: A) {
+  const api0 = await anyApi(ctx);
+  if (api0.auth.kind === "sandbox" && ctx.sandbox) {
+    const o = await overview(api0, ctx.sandbox.project_id);
+    return { api: api0, project: { id: o.id, slug: o.slug, plan: "sandbox", url: o.url, name: o.slug, status: "sandbox" }, o };
+  }
+  const { project, api } = await currentProject(ctx, api0, a.project);
+  return { api, project, o: await overview(api, project.id) };
+}
+async function svcTarget(ctx: Ctx, a: A) {
+  const t = await target(ctx, a);
+  // A környezet (alapból az éles): a szolgáltatás abból választódik (a deploy eszköz environment paramétere, 8. lépés).
+  if (a.environment) {
+    const env = pickEnvironment(t.o, a.environment);
+    return { ...t, svc: pickService({ ...t.o, services: t.o.services.filter((s) => s.environment_id === env.id) }, a.service) };
+  }
+  return { ...t, svc: pickService(t.o, a.service, ctx.link?.service_id) };
+}
+async function database(ctx: Ctx, a: A) {
+  const t = await target(ctx, a);
+  const env = pickEnvironment(t.o, a.environment);
+  const dbs = (await t.api.request<A[]>("GET", `/v1/environments/${env.id}/databases`)).data ?? [];
+  const d = a.database ? dbs.find((x) => x.name === a.database || x.id === a.database) : dbs.length === 1 ? dbs[0] : undefined;
+  if (!d) throw new CliError(a.database ? `no database ${a.database} in ${env.name}` : dbs.length ? "which database? pass its name" : `${env.name} has no database`, EXIT.usage,
+    { code: "database.not_found", databases: dbs.map((x) => x.name), next_step: dbs.length ? `Databases: ${dbs.map((x) => x.name).join(", ")}.` : "Create one with add_database." });
+  return { ...t, env, db: d };
+}
+
+const UNDERWAY = ["queued", "building", "migrating", "starting"];
+
+/**
+ * Waits while `going` holds, reading again every 3 seconds, up to wait_seconds (at most 50: under the 60-second request
+ * timeout of the MCP SDK clients). An agent cannot sleep between tool calls; without this it polls in a tight loop (the
+ * headless Claude Code probe: 134 turns for one deployment). `first`, when given, is the value already in hand.
+ */
+async function waitWhile(ctx: Ctx, seconds: number | undefined, get: () => Promise<A>, going: (x: A) => boolean, first?: A): Promise<A> {
+  const s = Math.min(Math.max(seconds ?? 0, 0), 50);
+  const until = Date.now() + s * 1000;
+  let x = first ?? await get();
+  for (let i = 0; going(x) && i < Math.ceil(s / 3) && Date.now() < until; i++) {
+    await ctx.sleep(Math.min(3000, Math.max(until - Date.now(), 0)));
+    x = await get();
+  }
+  return x;
+}
+
+const deploymentView = (d: A, detailed: boolean) => ({
+  id: d.id, status: d.status, service_id: d.service_id, build_id: d.build_id, trigger: d.trigger, failure: d.failure ?? null,
+  created_at: d.created_at, live_at: d.live_at, ...(detailed ? { reason: d.reason, events: d.events, image_digest: d.image_digest } : {}),
+  ...(d.status === "failed" ? { next_step: "Call explain_failure with this deployment_id." } : UNDERWAY.includes(d.status) ? { next_step: "Call deployment_status again with wait_seconds 50." } : {}),
+});
+
+export interface ToolSide {
+  side: "local" | "remote";
+  /** Local: deploy a folder (the server's working folder or inside it). Remote: none, the server cannot see files. */
+  deployFolder?: (ctx: Ctx, a: A) => Promise<A>;
+  /** Local: the figala.toml of a folder when no config text is given. */
+  readConfig?: (ctx: Ctx, a: A) => string;
+}
+
+/** Next steps that name tools instead of CLI commands (an agent on MCP calls tools). */
+function toolNextStep(code: unknown, side: ToolSide["side"]): string | null {
+  if (code === "project.unknown") return `Pass project (its slug or id; list_projects lists them)${side === "local" ? ", or deploy the folder: that creates the project" : ""}.`;
+  if (code === "project.not_found") return "Call list_projects for the projects of this organization.";
+  return null;
+}
+
+/**
+ * The handlers of every tool that works through the API alone: the local server adds the folder and the sign-in, the
+ * remote one (in the panel) runs them with an in-process API. `mk` makes a fresh context per call.
+ */
+export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler> {
+  const h = (f: (ctx: Ctx, a: A) => Promise<A>): Handler => async (a) => {
+    try {
+      return noSecrets(await f(mk(), a));
+    } catch (e) {
+      if (e instanceof CliError) {
+        // A sign-in error points to the login tool (locally) or to the client's own sign-in (remotely), never to a terminal command.
+        if (e.exit === EXIT.login) throw new CliError(e.message, e.exit, { ...e.data, next_step: o.side === "local" ? needSignIn().data!.next_step : "Sign in again in the client (OAuth)." });
+        const next = toolNextStep(e.data?.code, o.side);
+        if (next) throw new CliError(e.message, e.exit, { ...e.data, next_step: next });
+      }
+      throw e;
+    }
+  };
+  return {
+    whoami: h(async (ctx) => {
+      const api = await ctx.api();
+      if (api.auth.kind === "none") {
+        return { signed_in: false, sandbox: ctx.sandbox ? { id: ctx.sandbox.id, url: ctx.sandbox.url, expires_at: ctx.sandbox.expires_at } : null,
+          next_step: "Call login and give the user its link; a folder can also be deployed before sign-in (deploy)." };
+      }
+      const me = (await api.request<A>("GET", "/v1/me")).data;
+      return { signed_in: true, user: me.user ? { email: me.user.email, name: me.user.name } : null, organization: me.organization,
+        organizations: (me.organizations ?? []).map((o: A) => ({ id: o.id, slug: o.slug, role: o.role })), auth: { type: me.auth?.type, scopes: me.auth?.scopes } };
+    }),
+    list_projects: h(async (ctx) => ({ projects: await listProjects(await signedIn(ctx)) })),
+    project_status: h(async (ctx, a) => {
+      const { project, o } = await target(ctx, a);
+      if (a.response_format === "detailed") return { project, ...o };
+      return { project: { id: o.id, slug: o.slug, url: o.url, plan: project.plan }, environments: o.environments.map((e) => e.name),
+        services: o.services.map((s) => ({ name: s.name, type: s.type, primary: s.primary, url: s.urls[0] ?? null, live_deployment_id: s.live_deployment_id,
+          last_deployment: s.last_deployment ? { id: s.last_deployment.id, status: s.last_deployment.status, failure_code: s.last_deployment.failure?.code ?? null } : null })) };
+    }),
+    create_project: h(async (ctx, a) => {
+      const slug = a.slug ?? suggestProjectName(a.name);
+      if (!slug) throw new CliError("cannot derive a slug from the name", EXIT.usage, { code: "project.invalid_slug", next_step: "Pass slug: 3-24 characters [a-z0-9-]." });
+      const api = await signedIn(ctx);
+      const p = (await api.request<A>("POST", "/v1/projects", { body: { name: a.name, slug, plan: a.plan ?? await defaultPlan(api) } })).data;
+      return { ...p, ...(p.checkout_url ? { next_step: p.next_step ?? "The project is on the free plan and can deploy now; give the user checkout_url to move it to the requested plan." } : {}) };
+    }),
+    validate_config: h(async (ctx, a) => {
+      if (a.config === undefined && !o.readConfig) {
+        throw new CliError("pass config: the figala.toml text", EXIT.usage, { code: "config.text_required", next_step: "Pass the figala.toml text as config; the remote server cannot read local files." });
+      }
+      const text = a.config ?? o.readConfig!(ctx, a);
+      const api = (await ctx.api()).auth.kind === "none" ? new Api({ base: ctx.apiBase, auth: { kind: "none" }, userAgent: ctx.userAgent, fetch: ctx.fetch }) : await ctx.api();
+      const r = await api.request<A>("POST", "/v1/config/validate", { raw: new TextEncoder().encode(text), contentType: "application/toml", allow: [422], noOrg: true });
+      return r.status === 422 ? { valid: false, message: r.body?.error?.message, errors: r.body?.error?.details ?? [] } : r.data;
+    }),
+    deploy: h(async (ctx, a) => {
+      if ([a.folder !== undefined, !!a.repo, !!a.template, !!a.redeploy].filter(Boolean).length > 1) throw new CliError("give one source: folder, repo, template or redeploy", EXIT.usage, { code: "deploy.one_source" });
+      if (a.redeploy) {
+        // Az élő verzió újra, build nélkül (a változók így érvényesülnek; mappából telepített szolgáltatásnál a távoli MCP-n
+        // csak így; a 8. lépés átvétele találta, hogy hiányzott).
+        const { api, svc, o } = await svcTarget(ctx, a);
+        if (!svc.live_deployment_id) throw new CliError(`service ${svc.name} has no live deployment`, EXIT.error, { code: "deployment.none", next_step: "Deploy it first." });
+        const live = (await api.request<A>("GET", `/v1/deployments/${svc.live_deployment_id}`)).data;
+        const body = live.build_id ? { build_id: live.build_id } : live.image_repo && live.image_digest ? { image: `${live.image_repo}@${live.image_digest}` } : null;
+        if (!body) throw new CliError("the live deployment has neither a build nor an image to deploy again", EXIT.error, { code: "deployment.not_redeployable" });
+        const d = (await api.request<A>("POST", `/v1/services/${svc.id}/deployments`, { body })).data;
+        return { deployment_id: d.id, redeploy_of: live.id, service: svc.name, url: svc.urls[0] ?? o.url, next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
+      }
+      if (a.template) {
+        const { project, api } = await currentProject(ctx, await signedIn(ctx), a.project);
+        // Közvetlen sablon (F14): repó nélkül; a repós sablonra az API template.repo_name_required-dal felel (next_step-pel).
+        const r = (await api.request<A>("POST", `/v1/templates/${encodeURIComponent(a.template)}/deploy`, { body: { project_id: project.id, ...(a.repo_name ? { repo_name: a.repo_name, private: true } : {}) } })).data;
+        if (r.mode === "direct") {
+          const d = r.deployments?.[0]?.deployment_id;
+          return { ...r, ...(d ? { deployment_id: d } : {}), next_step: d ? "Call deployment_status with each deployment_id and wait_seconds 50; tell the user the notes." : "Nothing changed: the template is already in the project." };
+        }
+        return { ...r, next_step: "The build runs; call list_deployments for the service, then deployment_status with wait_seconds 50." };
+      }
+      if (a.repo) {
+        const { api, svc, o } = await svcTarget(ctx, a);
+        const b = (await api.request<A>("POST", `/v1/services/${svc.id}/builds`, { body: { source: "git", deploy: true, ...(a.ref ? { ref: a.ref } : {}) } })).data;
+        return { deployment_id: b.deployment_id, build_id: b.id, service: svc.name, url: svc.urls[0] ?? o.url, next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
+      }
+      if (!o.deployFolder) {
+        throw new CliError("the remote server cannot see local files: deploy a repository or a template", EXIT.usage, { code: "deploy.source_required",
+          next_step: "Pass repo true (the service's connected GitHub repository; connect_git connects one) or template with repo_name. A local folder deploys through the local MCP server (figala mcp)." });
+      }
+      return o.deployFolder(ctx, a);
+    }),
+    list_deployments: h(async (ctx, a) => {
+      const { api, svc } = await svcTarget(ctx, a);
+      const list = (await api.request<A[]>("GET", `/v1/services/${svc.id}/deployments`)).data ?? [];
+      return { service: svc.name, deployments: list.slice(0, a.limit ?? 10).map((d) => ({ id: d.id, status: d.status, trigger: d.trigger, created_at: d.created_at,
+        live_at: d.live_at, failure_code: d.failure?.code ?? null, live: d.id === svc.live_deployment_id })) };
+    }),
+    deployment_status: h(async (ctx, a) => {
+      const api = await anyApi(ctx);
+      const d = await waitWhile(ctx, a.wait_seconds, async () => (await api.request<A>("GET", `/v1/deployments/${encodeURIComponent(a.deployment_id)}`)).data,
+        (x) => UNDERWAY.includes(x.status));
+      return deploymentView(d, a.response_format === "detailed");
+    }),
+    logs: h(async (ctx, a) => {
+      const limit = a.limit ?? 100;
+      if (a.deployment_id) {
+        const api = await anyApi(ctx);
+        const d = (await api.request<A>("GET", `/v1/deployments/${encodeURIComponent(a.deployment_id)}`)).data;
+        if (!d.build_id) throw new CliError("this deployment was made from an image, without a build log", EXIT.error, { code: "build.none" });
+        const text = (await api.request<string>("GET", `/v1/builds/${d.build_id}/logs`, { query: { format: "text" } })).body as string;
+        const all = String(text ?? "").split("\n").filter(Boolean);
+        return { build_id: d.build_id, lines: all.slice(-limit), total_lines: all.length, ...(all.length > limit ? { note: `the last ${limit} of ${all.length} lines` } : {}) };
+      }
+      const { api, svc } = await svcTarget(ctx, a);
+      const r = await api.request<A[]>("GET", `/v1/services/${svc.id}/logs`, { query: { since: sinceToIso(a.since ?? "1h"), until: a.cursor, q: a.query, level: a.level, limit } });
+      const lines = [...(r.data ?? [])].reverse().map((l) => `${l.time} ${l.pod} ${l.message}`);
+      const oldest = r.data?.[r.data.length - 1]?.time;
+      return { service: svc.name, lines, next_cursor: (r.data ?? []).length >= limit && oldest ? oldest : null };
+    }),
+    explain_failure: h(async (ctx, a) => (await (await anyApi(ctx)).request<A>("GET", `/v1/deployments/${encodeURIComponent(a.deployment_id)}/explanation`)).data),
+    add_service: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      const s = (await api.request<A>("POST", `/v1/projects/${o.id}/services`, { body: { name: a.name, type: a.type ?? "web", ...(a.environment ? { environment: a.environment } : {}),
+        ...(a.port ? { port: a.port } : {}) } })).data;
+      if (a.start_command || a.cron_schedule) {
+        await api.request("PATCH", `/v1/services/${s.id}`, { body: { ...(a.start_command ? { start_cmd: a.start_command } : {}), ...(a.cron_schedule ? { cron_schedule: a.cron_schedule } : {}) } });
+      }
+      const dep = a.image ? (await api.request<A>("POST", `/v1/services/${s.id}/deployments`, { body: { image: a.image } })).data : null;
+      return { service: { id: s.id, name: s.name ?? a.name, type: s.type ?? a.type }, ...(dep ? { deployment_id: dep.id, next_step: "Call deployment_status with wait_seconds 50." } : { next_step: "Deploy it: deploy with service set to this name." }) };
+    }),
+    restart_service: h(async (ctx, a) => { const { api, svc } = await svcTarget(ctx, a); return { service: svc.name, ...(await api.request<A>("POST", `/v1/services/${svc.id}/restart`)).data }; }),
+    scale_service: h(async (ctx, a) => {
+      const { api, svc } = await svcTarget(ctx, a);
+      const r = await api.request<A>("POST", `/v1/services/${svc.id}/scale`, { body: { replicas: a.replicas } });
+      return { service: svc.name, replicas: a.replicas, warnings: r.body?.warnings ?? [] };
+    }),
+    sleep_environment: h(async (ctx, a) => { const { api, o } = await target(ctx, a); const e = pickEnvironment(o, a.environment); return { environment: e.name, ...(await api.request<A>("POST", `/v1/environments/${e.id}/sleep`)).data }; }),
+    wake_environment: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      const e = pickEnvironment(o, a.environment);
+      // A szünetelő ingyenes projekt (7 nap forgalom nélkül) ébresztése a folytatás (D97; a Cursor 40-es eszközkorlátja miatt
+      // nincs külön resume eszköz).
+      if (o.status === "paused" && !a.always_awake) return { environment: e.name, resumed: true, ...(await api.request<A>("POST", `/v1/projects/${o.id}/resume`)).data };
+      return { environment: e.name, ...(await api.request<A>("POST", `/v1/environments/${e.id}/wake`, a.always_awake ? { body: { always_awake: true } } : {})).data };
+    }),
+    set_env: h(async (ctx, a) => {
+      const { api, path, name } = await scopePath(ctx, a);
+      const wrap = (value: string) => (a.plain || a.build ? { value, ...(a.plain ? { secret: false } : {}), ...(a.build ? { build: true } : {}) } : value);
+      const r = await api.request<A>("PUT", path, { body: { variables: Object.fromEntries(Object.entries(a.variables as Record<string, string>).map(([k, v]) => [k, wrap(v)])) } });
+      const req = r.body?.requires ?? "none";
+      return { scope: a.scope ?? "service", name, set: Object.keys(a.variables), requires: req,
+        ...(req === "redeploy" ? { next_step: "Redeploy so the running app gets them: deploy again, or the CLI's figala redeploy." } : req === "rebuild" ? { next_step: "A build-time variable changed: deploy again to rebuild." } : {}) };
+    }),
+    get_env: h(async (ctx, a) => {
+      const { api, path, name } = await scopePath(ctx, a);
+      const vars = (await api.request<A[]>("GET", path)).data ?? [];
+      return { scope: a.scope ?? "service", name, variables: vars.map((v) => ({ key: v.key, value: v.secret ? null : v.value, secret: v.secret, build: v.build, runtime: v.runtime })) };
+    }),
+    add_database: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      const env = pickEnvironment(o, a.environment);
+      const d = (await api.request<A>("POST", `/v1/environments/${env.id}/databases`, { body: { ...(a.name ? { name: a.name } : {}), ...(a.engine ? { engine: a.engine } : {}),
+        ...(a.version ? { version: a.version } : {}), ...(a.extensions?.length ? { extensions: a.extensions } : {}) } })).data;
+      return { id: d.id, name: d.name, engine: d.engine, status: d.status, reference: d.reference,
+        next_step: `It is being created (database_status with wait_seconds 50 waits until it is ready). The app reads it from ${d.reference}; redeploy the app after.` };
+    }),
+    database_status: h(async (ctx, a) => {
+      const { api, db: found } = await database(ctx, a);
+      const db = await waitWhile(ctx, a.wait_seconds, async () => (await api.request<A>("GET", `/v1/databases/${found.id}`)).data, (x) => x.status === "creating", found);
+      const b = (await api.request<A>("GET", `/v1/databases/${db.id}/backups`)).data;
+      return { ...db, backups: { enabled: b.enabled, kind: b.kind ?? null, status: b.status, first_recoverability_point: b.first_recoverability_point ?? null, last_backup_at: b.last_backup_at ?? null,
+        recent: (b.backups ?? []).filter((x: A) => x.status === "completed").slice(0, 5).map((x: A) => ({ id: x.id, finished_at: x.finished_at })) } };
+    }),
+    restore_database: h(async (ctx, a) => {
+      const { api, db } = await database(ctx, a);
+      const r = (await api.request<A>("POST", `/v1/databases/${db.id}/restore`, { body: a.backup_id ? { backup_id: a.backup_id } : a.target_time ? { target_time: new Date(a.target_time).toISOString() } : {} })).data;
+      return { ...r, next_step: "The database keeps running. When the restore is ready, the user swaps it in the panel or with the CLI (figala db swap <id>)." };
+    }),
+    query_database: h(async (ctx, a) => {
+      const { api, db } = await database(ctx, a);
+      const r = (await api.request<A>("POST", `/v1/databases/${db.id}/query`, { body: { sql: a.sql, mode: "read", limit: a.limit ?? 50, ...(a.params?.length ? { params: a.params } : {}) } })).data;
+      return { columns: (r.columns ?? []).map((c: A) => c.name), rows: r.rows, row_count: r.row_count, truncated: r.truncated, command: r.command };
+    }),
+    add_bucket: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      const b = (await api.request<A>("POST", `/v1/projects/${o.id}/buckets`, { body: { name: a.name, ...(a.public ? { public: true } : {}) } })).data;
+      return { bucket: { id: b.id, name: b.name ?? a.name, status: b.status, public: !!a.public },
+        variables: ["S3_ENDPOINT", "S3_REGION", "S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", ...(a.public ? ["S3_PUBLIC_URL"] : [])],
+        next_step: "Ready within a minute; the production environment gets these variables (redeploy the app)." };
+    }),
+    run_job: h(async (ctx, a) => {
+      let api: Api;
+      let id = a.job_id as string | undefined;
+      if (!id) {
+        if (!a.command) throw new CliError("pass command, or job_id to keep waiting", EXIT.usage, { code: "job.command_required" });
+        const t = await svcTarget(ctx, a);
+        api = t.api;
+        id = (await api.request<A>("POST", `/v1/services/${t.svc.id}/jobs`, { body: { command: a.command, ...(a.timeout_seconds ? { timeout_seconds: a.timeout_seconds } : {}) } })).data.id;
+      } else api = await signedIn(ctx);
+      const lines: string[] = [];
+      let end: A | null = null;
+      try {
+        for await (const ev of api.stream(`/v1/jobs/${id}/logs`, { query: { follow: true }, signal: AbortSignal.timeout((a.wait_seconds ?? 60) * 1000) })) {
+          if (ev.event === "line") lines.push(JSON.parse(ev.data).t);
+          else if (ev.event === "end") { end = JSON.parse(ev.data); break; }
+        }
+      } catch (e) { if ((e as Error).name !== "TimeoutError" && (e as Error).name !== "AbortError") throw e; }
+      const tail = lines.slice(-200);
+      if (!end) return { job_id: id, status: "running", lines: tail, next_step: "Still running: call run_job with job_id to keep waiting." };
+      return { job_id: id, status: end.status, exit_code: end.exit_code, reason: end.reason, lines: tail, ...(lines.length > 200 ? { note: `the last 200 of ${lines.length} lines` } : {}) };
+    }),
+    wordpress: h(async (ctx, a) => {
+      let api: Api;
+      let id = a.job_id as string | undefined;
+      const figyelmeztetesek: string[] = [];
+      if (!id) {
+        const args = (a.args as string[] | undefined) ?? [];
+        try { wpEllenoriz(args); } catch (e) {
+          if (e instanceof WpHiba) throw new CliError(e.message, EXIT.usage, { code: e.code, next_step: "Use an allowed WP-CLI command; the site's secrets and arbitrary code stay out of reach." });
+          throw e;
+        }
+        // A jegyzékből telepített bővítmény: a lezárt és a nem létező nem települ, a régóta nem frissített figyelmeztetést kap.
+        for (const slug of bovitmenyTelepites(args).slugok) {
+          const it = await bovitmenyJegyzek(slug);
+          if (!it.ok) throw new CliError(`plugin ${slug}: ${it.ok_szoveg}`, EXIT.usage, { code: "wordpress.plugin_refused", next_step: "Choose a maintained plugin from the wordpress.org directory." });
+          if (it.figyelmeztetes) figyelmeztetesek.push(`plugin ${slug}: ${it.figyelmeztetes}`);
+        }
+        const t = await svcTarget(ctx, a);
+        api = t.api;
+        id = (await api.request<A>("POST", `/v1/services/${t.svc.id}/jobs`, { body: { command: wpParancs(args), timeout_seconds: a.timeout_seconds ?? 300 } })).data.id;
+      } else api = await signedIn(ctx);
+      const lines: string[] = [];
+      let end: A | null = null;
+      try {
+        for await (const ev of api.stream(`/v1/jobs/${id}/logs`, { query: { follow: true }, signal: AbortSignal.timeout((a.wait_seconds ?? 60) * 1000) })) {
+          if (ev.event === "line") lines.push(JSON.parse(ev.data).t);
+          else if (ev.event === "end") { end = JSON.parse(ev.data); break; }
+        }
+      } catch (e) { if ((e as Error).name !== "TimeoutError" && (e as Error).name !== "AbortError") throw e; }
+      const kimenet = lines.join("\n");
+      const vag = kimenet.length > 30_000 ? kimenet.slice(-30_000) : kimenet;
+      const extra = figyelmeztetesek.length ? { warnings: figyelmeztetesek } : {};
+      if (!end) return { job_id: id, status: "running", output: vag, ...extra, next_step: "Still running: call wordpress with job_id to keep waiting." };
+      return { job_id: id, status: end.status, exit_code: end.exit_code, output: vag, ...extra, ...(kimenet.length > 30_000 ? { note: "the last 30 000 characters of the output" } : {}),
+        ...(end.status !== "succeeded" ? { next_step: "Read the output: WP-CLI says what went wrong. Fix the arguments and call again." } : {}) };
+    }),
+    add_domain: h(async (ctx, a) => {
+      // A `<név>.figala.app` cím nem saját domain: az ingyenes projekt címének átnevezése (D97; a régi 30 napig átirányít).
+      const host = String(a.hostname ?? "").trim().toLowerCase().replace(/\.$/, "");
+      if (host.endsWith(".figala.app") && !host.slice(0, -".figala.app".length).includes(".")) {
+        const { api, project } = await target(ctx, a);
+        const r = (await api.request<A>("PATCH", `/v1/projects/${project.id}`, { body: { address: host.slice(0, -".figala.app".length) } })).data;
+        return { address: r.address, url: r.url, ...(r.previous_url ? { previous_url: r.previous_url, redirect_until: r.redirect_until } : {}),
+          next_step: r.next_step ?? "The address did not change." };
+      }
+      const { api, svc } = await svcTarget(ctx, a);
+      const d = (await api.request<A>("POST", `/v1/services/${svc.id}/domains`, { body: { hostname: a.hostname, ...(a.apex_mode ? { apex_mode: a.apex_mode } : {}), ...(a.migration ? { migration: true } : {}) } })).data;
+      return { id: d.id, hostname: d.hostname, status: d.status, records: d.records, warnings: d.warnings,
+        next_step: "Give the user these records for their DNS provider; after they set them, call domain_status with check true." };
+    }),
+    domain_status: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      let found: A | undefined;
+      for (const s of o.services) {
+        found = ((await api.request<A[]>("GET", `/v1/services/${s.id}/domains`)).data ?? []).find((d) => d.id === a.hostname || d.hostname === String(a.hostname).toLowerCase());
+        if (found) break;
+      }
+      if (!found) throw new CliError(`no domain ${a.hostname} in this project`, EXIT.error, { code: "domain.not_found", next_step: "Add it with add_domain." });
+      const get = async () => (await api.request<A>("GET", `/v1/domains/${found!.id}`)).data;
+      let d = await get();
+      if (a.check) {
+        const before = d.last_checked_at;
+        await api.request("POST", `/v1/domains/${found.id}/check`);
+        for (let i = 0; i < 10 && d.last_checked_at === before && d.status !== "active"; i++) { await ctx.sleep(2000); d = await get(); }
+      }
+      return { hostname: d.hostname, status: d.status, reason: d.reason_text, ssl_status: d.ssl_status, records: d.status === "active" ? [] : d.records, warnings: d.warnings,
+        last_checked_at: d.last_checked_at };
+    }),
+    connect_git: h(async (ctx, a) => {
+      const { api, svc } = await svcTarget(ctx, a);
+      const r = (await api.request<A>("PUT", `/v1/services/${svc.id}/source`, { body: { provider: "github", repo: a.repo, ...(a.branch ? { branch: a.branch } : {}) } })).data;
+      return { service: svc.name, ...r, next_step: "A push to the branch deploys; deploy with repo true builds it now." };
+    }),
+    list_previews: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      const envs = (await api.request<A[]>("GET", `/v1/projects/${o.id}/environments`)).data ?? [];
+      return { previews: envs.filter((e) => e.kind === "preview").map((e) => ({ name: e.name, ...e.preview })) };
+    }),
+    set_protection: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      const e = pickEnvironment(o, a.environment);
+      const r = (await api.request<A>("PATCH", `/v1/environments/${e.id}/protection`, { body: { protection: a.protection } })).data;
+      return { environment: e.name, protection: r?.protection ?? a.protection,
+        note: a.protection === "none" ? "Public within a minute." : "Private within a minute: only members of the organization, after Figala sign-in." };
+    }),
+    approve_preview: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      const envs = (await api.request<A[]>("GET", `/v1/projects/${o.id}/environments`)).data ?? [];
+      const n = String(a.preview).replace(/^#|^pr-/i, "");
+      const e = envs.find((x) => x.kind === "preview" && (x.name === a.preview || x.id === a.preview || String(x.preview?.pr_number) === n));
+      if (!e) throw new CliError(`no preview ${a.preview}`, EXIT.error, { code: "preview.not_found", next_step: "Call list_previews." });
+      // A fork kódját csak ember engedheti a fürtbe: tokennel az API a jóváhagyó lap címét adja, azt kapja a felhasználó.
+      const r = await api.request<A>("POST", `/v1/environments/${e.id}/approve`, { allow: [403] });
+      const err = (r.body as A)?.error;
+      if (r.status === 403 && err?.code === "preview.needs_person") return { preview: e.name, status: "needs_person", approve_url: err.approve_url, next_step: err.next_step };
+      if (r.status === 403) throw apiError(403, r.body);
+      return { preview: e.name, ...r.data };
+    }),
+    rollback: h(async (ctx, a) => {
+      const { api, svc } = await svcTarget(ctx, a);
+      let to = a.deployment_id as string | undefined;
+      if (!to) {
+        const list = (await api.request<A[]>("GET", `/v1/services/${svc.id}/deployments`)).data ?? [];
+        to = list.find((d) => d.live_at && d.id !== svc.live_deployment_id)?.id;
+        if (!to) throw new CliError("there is no earlier live deployment", EXIT.error, { code: "rollback.no_target", next_step: "Call list_deployments." });
+      }
+      const r = await api.request<A>("POST", `/v1/deployments/${encodeURIComponent(to)}/rollback`);
+      return { deployment_id: r.data.id, rollback_of: to, service: svc.name, migration_between: !!r.body?.migration_between,
+        ...(r.body?.migration_between ? { warning: "A migration ran after that deployment: the database does not roll back." } : {}), next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
+    }),
+    // A belépett felhasználó tokenjével (a vak ellenőrzés találta, hogy token nélkül hívott, és belépve is 401 jött).
+    list_templates: h(async (ctx) => ({ templates: (await (await signedIn(ctx)).request<A[]>("GET", "/v1/templates", { noOrg: true })).data ?? [] })),
+    // Az export állapota ugyanezzel az eszközzel (export_id), a Cursor 40-es eszközkorlátja alatt maradva.
+    export_project: h(async (ctx, a) => {
+      if (a.export_id) return (await (await signedIn(ctx)).request<A>("GET", `/v1/exports/${encodeURIComponent(a.export_id)}`)).data;
+      const { api, o } = await target(ctx, a);
+      const e = (await api.request<A>("POST", `/v1/projects/${o.id}/export`)).data;
+      return { export_id: e.id, status: e.status, next_step: "Call export_project again with export_id; when ready it has one-hour download links." };
+    }),
+    mail_setup: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      const base = `/v1/projects/${o.id}/mail`;
+      let requires = "none";
+      if (a.enabled !== undefined) requires = (await api.request<A>("PATCH", base, { body: { smtp: a.enabled } })).body?.requires ?? "none";
+      let domain: A | null = null;
+      if (a.domain) {
+        const r = await api.request<A>("POST", `${base}/domains`, { body: { name: a.domain }, allow: [409] });
+        domain = r.status === 409 ? (await api.request<A>("GET", `${base}/domains/${encodeURIComponent(a.domain)}`)).data : r.data;
+      }
+      const s = (await api.request<A>("GET", base)).data;
+      return { ...s, ...(domain ? { domain: { name: domain.name, state: domain.state, records: domain.records } } : {}), requires,
+        ...(domain && domain.state !== "active" ? { next_step: "Give the user the domain's records for their DNS; mail_dns_status shows progress." } : requires === "redeploy" ? { next_step: "Redeploy so the services get SMTP_URL." } : {}) };
+    }),
+    create_smtp_credential: h(async (ctx, a) => {
+      const { api, o, svc } = await svcTarget(ctx, a);
+      const c = (await api.request<A>("POST", `/v1/projects/${o.id}/mail/smtp-credentials`, { body: { service_id: svc.id } })).data;
+      return { id: c.id, username: c.username, service: svc.name, host: c.host, port: c.port,
+        note: "The password is not returned here. The service already gets ${{mail.SMTP_URL}}; for use outside Figala the user creates one in the panel or with figala mail smtp create, which shows the password once." };
+    }),
+    mail_log: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      return { messages: (await api.request<A[]>("GET", `/v1/projects/${o.id}/mail/log`, { query: { recipient: a.recipient, status: a.status, limit: a.limit } })).data ?? [] };
+    }),
+    mail_suppressions: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      return { suppressions: (await api.request<A[]>("GET", `/v1/projects/${o.id}/mail/suppressions`, { query: { limit: a.limit } })).data ?? [] };
+    }),
+    mail_dns_status: h(async (ctx, a) => {
+      const { api, o } = await target(ctx, a);
+      return (await api.request<A>("GET", `/v1/projects/${o.id}/mail/domains/${encodeURIComponent(a.domain)}`)).data;
+    }),
+  };
+}
+
+async function scopePath(ctx: Ctx, a: A) {
+  const { api, o, project } = await target(ctx, a);
+  const scope = a.scope ?? "service";
+  if (scope === "environment") { const e = pickEnvironment(o, a.environment); return { api, path: `/v1/environments/${e.id}/variables`, name: e.name }; }
+  if (scope === "project") return { api, path: `/v1/projects/${project.id}/variables`, name: project.slug };
+  const s = pickService(o, a.service, ctx.link?.service_id);
+  return { api, path: `/v1/services/${s.id}/variables`, name: s.name };
+}

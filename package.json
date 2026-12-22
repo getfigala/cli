@@ -1,30 +1,67 @@
 {
   "name": "figala",
-  "version": "0.1.0",
-  "description": "Command line tool for Figala, a European app platform. This early version generates and checks project configuration.",
-  "keywords": ["figala", "deploy", "paas", "cli", "figala.toml"],
+  "version": "0.2.0",
+  "description": "Command line tool and MCP server for Figala, the European app platform: deploy apps with databases and domains, read logs, roll back. Works without prompts for AI agents and CI.",
+  "keywords": [
+    "figala",
+    "deploy",
+    "paas",
+    "cli",
+    "mcp",
+    "agents",
+    "eu",
+    "postgres"
+  ],
   "license": "MIT",
   "author": "Figala",
-  "homepage": "https://github.com/getfigala/cli#readme",
-  "bugs": "https://github.com/getfigala/cli/issues",
+  "homepage": "https://figala.dev/docs/cli",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/getfigala/cli.git"
   },
+  "bugs": "https://github.com/getfigala/cli/issues",
   "type": "module",
   "bin": {
-    "figala": "bin/figala.js"
+    "figala": "dist/figala.mjs"
   },
   "files": [
-    "bin",
-    "src",
+    "dist",
     "README.md",
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
+  "mcpName": "dev.figala/figala",
   "scripts": {
-    "test": "node --test"
+    "build": "node build.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json",
+    "start": "node src/bin.ts",
+    "prepack": "node build.mjs"
+  },
+  "optionalDependencies": {
+    "@napi-rs/keyring": "2.1.2"
+  },
+  "devDependencies": {
+    "@figala/mcp": "0.2.0",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/server": "2.4.0",
+    "@types/node": "24.19.2",
+    "@types/ws": "8.18.2",
+    "esbuild": "0.28.2",
+    "ignore": "7.0.14",
+    "smol-toml": "1.9.1",
+    "tar": "7.5.22",
+    "typescript": "7.0.2",
+    "vitest": "5.0.5",
+    "ws": "8.22.2",
+    "zod": "4.6.7"
+  },
+  "workspaces": [
+    "mcp"
+  ],
+  "publishConfig": {
+    "access": "public"
   }
 }

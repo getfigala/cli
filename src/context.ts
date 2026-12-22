@@ -1,0 +1,207 @@
+// What every command needs: the output, the API with the right authentication, the project folder, and resolving the
+// project and the service from flags, the linked project, figala.toml or the sandbox.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parse as parseToml } from "smol-toml";
+import { Api, type Auth, resolveAuth } from "./api.ts";
+import { apiBase, credentialStore, type CredentialStore, projectRoot, type ProjectLink, readLink, readSandbox, type SandboxState } from "./config.ts";
+import { CliError, EXIT, type Out } from "./output.ts";
+
+export interface Ctx {
+  env: NodeJS.ProcessEnv;
+  out: Out;
+  interactive: boolean;
+  apiBase: string;
+  store: CredentialStore;
+  root: string;
+  link: ProjectLink | null;
+  sandbox: SandboxState | null;
+  orgFlag: string | undefined;
+  version: string;
+  userAgent: string;
+  fetch: typeof fetch;
+  sleep: (ms: number) => Promise<void>;
+  /** All of stdin (for a secret value: never from the command line, where other processes see it). */
+  readStdin(): Promise<string>;
+  /** Resolves when the user stops a long-running command (Ctrl-C, SIGTERM). */
+  stopped(): Promise<void>;
+  /** The API with the stored or given authentication (FIGALA_TOKEN first). */
+  api(): Promise<Api>;
+  /** The API with the sandbox token of this folder (deploy before sign-in). */
+  sandboxApi(): Api | null;
+  /** The options this context was made from (the MCP server makes a fresh context per tool call). */
+  options: CtxOptions;
+}
+
+export type CtxOptions = { env: NodeJS.ProcessEnv; out: Out; interactive: boolean; apiFlag?: string | undefined; orgFlag?: string | undefined; cwd?: string;
+  version: string; fetch?: typeof fetch; sleep?: (ms: number) => Promise<void>; readStdin?: () => Promise<string>; stopped?: () => Promise<void> };
+
+export function makeCtx(o: CtxOptions): Ctx {
+  const base = apiBase(o.env, o.apiFlag);
+  const root = projectRoot(o.cwd);
+  const store = credentialStore(base, o.env);
+  const link = readLink(root);
+  const sandbox = readSandbox(root);
+  const f = o.fetch ?? fetch;
+  const ua = `figala-cli/${o.version} (${process.platform}; node ${process.versions.node})`;
+  let cached: Api | null = null;
+  return {
+    options: o, env: o.env, out: o.out, interactive: o.interactive, apiBase: base, store, root, link, sandbox, orgFlag: o.orgFlag, version: o.version, userAgent: ua, fetch: f,
+    sleep: o.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms))),
+    readStdin: o.readStdin ?? readStdin,
+    stopped: o.stopped ?? (() => new Promise<void>((r) => { process.once("SIGINT", () => r()); process.once("SIGTERM", () => r()); })),
+    async api() {
+      if (cached) return cached;
+      const auth: Auth = await resolveAuth({ env: o.env, store, orgFlag: o.orgFlag, linkOrg: link?.org_id, f });
+      cached = new Api({ base, auth, userAgent: ua, fetch: f });
+      return cached;
+    },
+    sandboxApi() {
+      if (!sandbox || sandbox.api !== base) return null;
+      return new Api({ base, auth: { kind: "sandbox", bearer: sandbox.token }, userAgent: ua, fetch: f });
+    },
+  };
+}
+
+async function readStdin(): Promise<string> {
+  if (process.stdin.isTTY) throw new CliError("this reads the value from stdin: pipe it in (… | figala …) or redirect a file (< file)", EXIT.usage);
+  let s = "";
+  for await (const c of process.stdin) { s += c; if (s.length > 1024 * 1024) throw new CliError("stdin is larger than 1 MB", EXIT.usage); }
+  return s;
+}
+
+/** Sign-in required: exit 3 with the next step (the agent runs `figala login` and gives the link to the user). */
+export function needLogin(message = "sign-in required") {
+  return new CliError(message, EXIT.login, { code: "auth.required", next_step: "Run `figala login` (or set FIGALA_TOKEN); for an agent it prints a link for the user and exits with 3." });
+}
+
+export async function signedIn(ctx: Ctx): Promise<Api> {
+  const api = await ctx.api();
+  if (api.auth.kind === "none") throw needLogin();
+  return api;
+}
+
+/** The `project` key of figala.toml in the project folder, if any. */
+export function tomlProject(root: string): string | null {
+  const p = join(root, "figala.toml");
+  if (!existsSync(p)) return null;
+  try {
+    const t = parseToml(readFileSync(p, "utf8")) as { project?: unknown };
+    return typeof t.project === "string" ? t.project : null;
+  } catch (e) {
+    throw new CliError(`figala.toml is not valid TOML: ${(e as Error).message.split("\n")[0]}`, EXIT.usage);
+  }
+}
+
+export interface ProjectSummary { id: string; slug: string; name: string; plan: string; url: string; status: string }
+
+/** All projects of the organization (following the cursor). */
+export async function listProjects(api: Api): Promise<ProjectSummary[]> {
+  const all: ProjectSummary[] = [];
+  let cursor: string | undefined;
+  for (let i = 0; i < 50; i++) {
+    const r = await api.request<ProjectSummary[]>("GET", "/v1/projects", { query: { limit: 100, cursor } });
+    all.push(...(r.data ?? []));
+    cursor = r.body?.next_cursor ?? undefined;
+    if (!cursor) break;
+  }
+  return all;
+}
+
+/** A project by id or slug among the organization's projects; null if none. */
+export async function findProject(api: Api, idOrSlug: string): Promise<ProjectSummary | null> {
+  return (await listProjects(api)).find((p) => p.id === idOrSlug || p.slug === idOrSlug) ?? null;
+}
+
+export interface Overview { id: string; slug: string; url: string; status?: string; services: Array<{ id: string; name: string; type: string; primary: boolean; urls: string[]; environment_id: string;
+  live_deployment_id: string | null; last_deployment: { id: string; status: string; failure: { code: string | null; message: string | null } | null } | null }>;
+  environments: Array<{ id: string; name: string; kind: string; protection?: string }> }
+
+export const overview = async (api: Api, projectId: string) => (await api.request<Overview>("GET", `/v1/projects/${projectId}`)).data;
+
+/**
+ * The plan of a new project when none is given: the shared pool in a Studio or Agency organization, else free. The API
+ * defaults to free in a per-project organization and refuses another plan in a pooled organization, so the client picks it.
+ */
+export async function defaultPlan(api: Api): Promise<string> {
+  const kind = (await api.request<any>("GET", "/v1/me").catch(() => null))?.data?.organization?.plan_kind;
+  return kind === "studio" || kind === "agency" ? "pool" : "free";
+}
+
+/** The same API in another organization (OAuth: the Figala-Org header). */
+export const inOrg = (api: Api, org: string) => new Api({ base: api.base, auth: { ...api.auth, org }, userAgent: api.userAgent, fetch: api.fetch });
+
+/**
+ * A project by id or slug: first in the current organization, then (OAuth, by id: for example after a claim moved it to
+ * the personal organization) in the user's other organizations. Returns the API set to the project's organization.
+ */
+export async function locateProject(api: Api, key: string): Promise<{ project: ProjectSummary; api: Api } | null> {
+  if (api.auth.org || api.auth.kind !== "oauth") {
+    const p = await findProject(api, key).catch((e) => { if (e instanceof CliError && e.data?.code === "org.not_selected") return null; throw e; });
+    if (p) return { project: p, api };
+  }
+  if (api.auth.kind !== "oauth") return null;
+  const orgs = ((await api.request<any>("GET", "/v1/me", { noOrg: true })).data?.organizations ?? []) as Array<{ id: string }>;
+  for (const o of orgs) {
+    if (o.id === api.auth.org) continue;
+    const other = inOrg(api, o.id);
+    const p = await findProject(other, key);
+    if (p) return { project: p, api: other };
+  }
+  return null;
+}
+
+/** The project of this folder (signed-in): --project, the linked project, or figala.toml's project key. */
+export async function currentProject(ctx: Ctx, api: Api, flag?: string): Promise<{ project: ProjectSummary; api: Api }> {
+  const key = flag ?? ctx.link?.project_id ?? tomlProject(ctx.root);
+  if (!key) throw new CliError("no project for this folder", EXIT.usage, { code: "project.unknown", next_step: "Run `figala link <project>`, pass --project, or deploy (it creates the project)." });
+  const found = await locateProject(api, key);
+  if (!found) throw new CliError(`no project ${key} in your organizations`, EXIT.error, { code: "project.not_found", next_step: "List them with `figala projects`, or choose the organization with --org." });
+  return found;
+}
+
+/** The service: --service by name, the linked service, else the primary one. */
+export function pickService(o: Overview, name?: string, linked?: string) {
+  const s = name ? o.services.find((x) => x.name === name || x.id === name) : (linked && o.services.find((x) => x.id === linked)) || o.services.find((x) => x.primary) || o.services[0];
+  if (!s) throw new CliError(name ? `no service ${name} in project ${o.slug}` : `project ${o.slug} has no service yet`, EXIT.error,
+    { code: "service.not_found", next_step: name ? `Services: ${o.services.map((x) => x.name).join(", ") || "none"}.` : "Deploy first: `figala deploy`." });
+  return s;
+}
+
+/** Signed in: the project (--project, the link, figala.toml) and its overview; no service needed (databases, variables). */
+export async function projectTarget(ctx: Ctx, flags: { project?: string | undefined }) {
+  const { project, api } = await currentProject(ctx, await signedIn(ctx), flags.project);
+  return { api, project, o: await overview(api, project.id) };
+}
+
+/** Signed in: the project (--project, the link, figala.toml), its overview and the service (--service, the linked, the primary). */
+export async function serviceTarget(ctx: Ctx, flags: { project?: string | undefined; service?: string | undefined }) {
+  const { api, project, o } = await projectTarget(ctx, flags);
+  return { api, project, o, svc: pickService(o, flags.service, ctx.link?.service_id) };
+}
+
+/** The environment by name or id; default: the production environment. */
+export function pickEnvironment(o: Overview, name?: string) {
+  const e = name ? o.environments.find((x) => x.name === name || x.id === name) : o.environments.find((x) => x.kind === "production") ?? o.environments[0];
+  if (!e) throw new CliError(name ? `no environment ${name} in project ${o.slug}` : `project ${o.slug} has no environment`, EXIT.usage,
+    { code: "environment.not_found", next_step: `Environments: ${o.environments.map((x) => x.name).join(", ") || "none"}.` });
+  return e;
+}
+
+/**
+ * Confirmation of a destructive or irreversible step. --yes confirms. A person at a terminal types the name; an agent
+ * (no terminal) gets exit 2 and asks the user first: the human decides, then the agent runs it again with --yes.
+ */
+export async function confirm(ctx: Ctx, o: { yes: boolean; action: string; name: string }) {
+  if (o.yes) return;
+  if (!ctx.interactive) {
+    throw new CliError(`${o.action} needs confirmation`, EXIT.usage, { code: "confirmation_required", action: o.action, target: o.name,
+      next_step: `Ask the user whether to ${o.action}; if they agree, run the same command with --yes.` });
+  }
+  const { createInterface } = await import("node:readline/promises");
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    const answer = await rl.question(`To ${o.action}, type ${o.name}: `);
+    if (answer.trim() !== o.name) throw new CliError("not confirmed", EXIT.usage, { code: "confirmation_declined" });
+  } finally { rl.close(); }
+}

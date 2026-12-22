@@ -1,0 +1,171 @@
+# getfigala/cli: a tag v<version> builds a DRAFT release. Nothing becomes public without a person:
+#   - the GitHub Release stays a draft until it is published by hand (that event updates the Homebrew tap, tap.yml);
+#   - npm gets a staged version (npm stage publish), which a maintainer approves with 2FA on npmjs.com.
+# The binaries are smoke-tested on their own platforms; the macOS ones are re-signed ad hoc (the cross-compiled darwin-x64
+# carries Bun's original signature, which no longer matches the file). The checksums get a build provenance attestation;
+# the SBOMs (CycloneDX, the npm bundle's and the binaries') are release assets and are in the checksums too.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+env:
+  BUN_VERSION: "1.4.4"
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: The tag matches package.json
+        run: test "v$(node -p 'require("./package.json").version')" = "$GITHUB_REF_NAME"
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Binaries for 8 platforms
+        run: BUN="$(command -v bun)" node scripts/binaries.mjs --out dist/release
+      - name: SBOM of the npm bundle, and of the binaries (the same bundle plus the Bun runtime); CRA Annex I Part II (1)
+        run: |
+          set -eu
+          cp dist/figala.cdx.json dist/release/figala.cdx.json
+          node -e '
+            const fs = require("fs"); const v = process.env.BUN_VERSION; const ref = `pkg:generic/bun@${v}`;
+            const b = JSON.parse(fs.readFileSync("dist/figala.cdx.json", "utf8"));
+            b.components.push({ type: "application", "bom-ref": ref, name: "bun", version: v, purl: ref });
+            b.dependencies[0].dependsOn.push(ref); delete b.serialNumber;
+            fs.writeFileSync("dist/release/figala-binaries.cdx.json", JSON.stringify(b, null, 2) + "\n");'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            dist/release/*.tar.gz
+            dist/release/*.zip
+            dist/release/*.cdx.json
+          if-no-files-found: error
+
+  smoke-linux:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, archive: figala-linux-x64.tar.gz, image: "" }
+          - { runner: ubuntu-24.04-arm, archive: figala-linux-arm64.tar.gz, image: "" }
+          - { runner: ubuntu-24.04, archive: figala-linux-x64-musl.tar.gz, image: "alpine:3.22" }
+          - { runner: ubuntu-24.04-arm, archive: figala-linux-arm64-musl.tar.gz, image: "alpine:3.22" }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - run: tar -xzf "${{ matrix.archive }}" figala
+      - name: Runs (glibc on the runner, musl in Alpine)
+        run: |
+          if [ -n "${{ matrix.image }}" ]; then
+            # Bun's musl runtime needs libstdc++ and libgcc (measured: without them it does not start).
+            docker run --rm -v "$PWD:/w" -w /w "${{ matrix.image }}" sh -c "apk add --no-cache libstdc++ libgcc >/dev/null && ./figala --version"
+          else
+            ./figala --version && ./figala help --json > /dev/null
+          fi
+
+  macos:
+    needs: build
+    runs-on: macos-15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - name: Re-sign ad hoc, verify, run the arm64 one
+        run: |
+          set -eu
+          for t in darwin-arm64 darwin-x64; do
+            mkdir "$t" && tar -xzf "figala-$t.tar.gz" -C "$t"
+            codesign --force --sign - "$t/figala"
+            codesign --verify --strict --verbose=2 "$t/figala"
+            tar -czf "figala-$t.tar.gz" -C "$t" figala LICENSE README.md
+          done
+          ./darwin-arm64/figala --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos
+          path: figala-darwin-*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    needs: build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+      - shell: pwsh
+        run: |
+          Expand-Archive figala-windows-x64.zip -DestinationPath x64
+          ./x64/figala.exe --version
+          ./x64/figala.exe help --json | Out-Null
+
+  draft:
+    needs: [build, smoke-linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos
+          path: out
+      - name: Checksums and the formula
+        run: |
+          set -eu
+          cd out
+          sha256sum figala-*.tar.gz figala-*.zip figala*.cdx.json > SHA256SUMS
+          node ../scripts/formula.mjs "$GITHUB_REF_NAME" SHA256SUMS > figala.rb
+          cp ../install.sh install.sh
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: out/SHA256SUMS
+      - name: Draft release (published by hand)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes out/*
+
+  npm:
+    needs: draft
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          cache: npm
+      - name: npm with staged publishing (11.15.0 or newer)
+        run: npm install -g npm@11.19.1
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: Staged publish (trusted publishing, provenance; a maintainer approves with 2FA)
+        run: npm stage publish --access public
