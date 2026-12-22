@@ -79,12 +79,14 @@ jobs:
 
   macos:
     needs: build
-    runs-on: macos-15
+    # Intel: 12-22 the arm64 job waited 15 minutes and was cancelled ("not acquired by Runner of type hosted"; GitHub:
+    # "capacity constraints ... macOS arm64"). Signing works for both architectures here; the x64 binary is the one run.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
-      - name: Re-sign ad hoc, verify, run the arm64 one
+      - name: Re-sign ad hoc, verify, run the x64 one
         run: |
           set -eu
           for t in darwin-arm64 darwin-x64; do
@@ -93,7 +95,8 @@ jobs:
             codesign --verify --strict --verbose=2 "$t/figala"
             tar -czf "figala-$t.tar.gz" -C "$t" figala LICENSE README.md
           done
-          ./darwin-arm64/figala --version
+          lipo -archs darwin-arm64/figala | grep -qx arm64
+          ./darwin-x64/figala --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-macos
