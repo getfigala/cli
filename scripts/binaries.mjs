@@ -11,18 +11,41 @@
 //   the binary, LICENSE and README.md, and SHA256SUMS.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
-const deps = { ...pkg.dependencies, ...pkg.optionalDependencies };
-for (const n of ["ignore", "smol-toml", "tar", "@modelcontextprotocol/server", "zod"]) deps[n] = pkg.devDependencies[n];
 // The shared MCP tools: next to the CLI in the mirror (mcp/), in the monorepo packages/mcp.
 const MCP = [join(ROOT, "mcp"), join(ROOT, "..", "..", "packages", "mcp")].find((d) => existsSync(join(d, "package.json")));
 if (!MCP) throw new Error("the @figala/mcp package is missing (mcp/ or ../../packages/mcp)");
+
+/** The npm packages the source imports, read from the source: a hand-written list missed `yaml` in the first 0.3.0 build. */
+export function bundledPackages(dirs = [join(ROOT, "src"), join(MCP, "src")]) {
+  const names = new Set();
+  for (const dir of dirs) for (const f of readdirSync(dir, { recursive: true })) {
+    if (!/\.ts$/.test(f)) continue;
+    for (const m of readFileSync(join(dir, f), "utf8").matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)"([^"\n]+)"/g)) {
+      const s = m[1];
+      if (s.startsWith(".") || s.startsWith("node:") || s.startsWith("@figala/")) continue;
+      names.add(s.split("/").slice(0, s.startsWith("@") ? 2 : 1).join("/"));
+    }
+  }
+  return [...names].sort();
+}
+
+/** What a stage folder installs: the runtime dependencies and every imported package, at the version in package.json. */
+export function stageDependencies() {
+  const deps = { ...pkg.dependencies, ...pkg.optionalDependencies };
+  for (const n of bundledPackages()) {
+    const v = deps[n] ?? pkg.devDependencies[n];
+    if (!v) throw new Error(`${n} is imported by the source, but package.json does not list it`);
+    deps[n] = v;
+  }
+  return deps;
+}
 
 export const TARGETS = [
   { name: "linux-x64", bun: "bun-linux-x64-baseline", os: "linux", cpu: "x64", libc: "glibc", node: "linux-x64-gnu" },
@@ -50,6 +73,7 @@ export function build({ only, out } = args()) {
   if (!targets.length) throw new Error(`no such target; targets: ${TARGETS.map((t) => t.name).join(", ")}`);
   rmSync(out, { recursive: true, force: true });
   mkdirSync(out, { recursive: true });
+  const deps = stageDependencies();
   const sums = [];
   const results = [];
   for (const t of targets) {

@@ -8,6 +8,8 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { build } from "esbuild";
+import { bundledPackages, stageDependencies } from "../scripts/binaries.mjs";
 import { formula } from "../scripts/formula.mjs";
 import { packageRoot, sbom } from "../scripts/sbom.mjs";
 
@@ -38,6 +40,21 @@ describe("SBOM (CRA Annex I Part II (1))", () => {
     expect(b.dependencies[0].dependsOn).toHaveLength(4);
     expect(b.serialNumber).toMatch(/^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(sbom({ inputs }, o)).toEqual(b);
+  });
+});
+
+describe("the packages of the binaries", () => {
+  it("the stage folder installs exactly what the bundler finds in the source, at the pinned versions", async () => {
+    const mcp = [join(import.meta.dirname, "..", "mcp"), join(import.meta.dirname, "..", "..", "..", "packages", "mcp")].find((d) => existsSync(join(d, "package.json")))!;
+    const r = await build({
+      entryPoints: { cli: join(import.meta.dirname, "..", "src", "bin.ts"), mcp: join(mcp, "src", "index.ts") }, outdir: tmpdir(),
+      bundle: true, write: false, metafile: true, platform: "node", format: "esm", packages: "external", logLevel: "silent",
+    });
+    const found = new Set(Object.values(r.metafile.inputs).flatMap((i) => i.imports).filter((i) => i.external && !/^node:|^@figala\//.test(i.path))
+      .map((i) => i.path.split("/").slice(0, i.path.startsWith("@") ? 2 : 1).join("/")));
+    expect(bundledPackages()).toEqual([...found].sort());
+    expect(bundledPackages()).toContain("yaml");
+    for (const n of bundledPackages()) expect(stageDependencies()[n], n).toMatch(/^\d+\.\d+\.\d+$/);
   });
 });
 

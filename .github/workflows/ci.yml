@@ -25,3 +25,28 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: node dist/figala.mjs --version
+
+  # The release builds its binaries from a separate install; this catches a package missing there before a tag does.
+  binary:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4" # the same as BUN_VERSION in release.yml
+      - run: npm ci --ignore-scripts
+      - run: BUN="$(command -v bun)" node scripts/binaries.mjs --only linux-x64 --out dist/release
+      - name: Runs, and reads a Compose file
+        run: |
+          set -eu
+          mkdir try && cd try
+          printf 'services:\n  web:\n    image: nginx:1.29\n    ports: ["80:80"]\n' > docker-compose.yml
+          ../dist/release/host/figala --version
+          ../dist/release/host/figala init --from docker-compose.yml --json
+          grep -q nginx figala.toml
