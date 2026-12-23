@@ -5,14 +5,16 @@
 //   primary one (created as `web` if the project has none). A figala.toml in the folder is applied first (PUT
 //   /v1/projects/{id}/config: services, databases, variables, predeploy), so this deployment already runs with it; an
 //   invalid file stops before the upload with every error at once.
-// - Not signed in: a deployment before sign-in (sandbox, 03. fejezet 3.16) for one hour. Only the person who claims it can
-//   see the app: `figala claim` prints the link for the user. A second `figala deploy` in the same folder reuses it.
+// - A service with `image` in figala.toml runs that ready image: nothing is uploaded or built.
+// - Not signed in: a deployment before sign-in (sandbox, 03. fejezet 3.16) for one hour. figala.toml applies here too, within
+//   the limits (one service, one Postgres, variables); what is left out comes back in config.warnings. Only the person who
+//   claims it can see the app: `figala claim` prints the link for the user. A second `figala deploy` in the folder reuses it.
 // - On failure the result carries the platform's explanation (cause, evidence, fix) and exits with 1.
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { Api } from "../api.ts";
 import { removeSandbox, writeLink, writeSandbox } from "../config.ts";
-import { type Ctx, defaultPlan, locateProject, overview, pickEnvironment, pickService, tomlProject } from "../context.ts";
+import { type Ctx, defaultPlan, locateProject, overview, pickEnvironment, pickService, readToml, tomlProject } from "../context.ts";
 import { suggestProjectName } from "../detect.ts";
 import { agentName, CliError, EXIT } from "../output.ts";
 import { packFolder } from "../pack.ts";
@@ -35,7 +37,34 @@ export async function waitDeployment(ctx: Ctx, api: Api, id: string, timeoutSec:
   }
 }
 
-async function uploadAndBuild(ctx: Ctx, api: Api, dir: string, serviceId: string) {
+type Applied = { applied: true; changes: string[]; warnings: string[]; deployments: Array<{ deployment_id: string; service_id: string }>; image_errors: Array<{ service_id: string; code: string; message: string }> };
+type Run = { upload?: { id: string; sha256: string; bytes: number; files: number }; build_id: string | null; deployment_id: string; cold: string | null };
+
+/**
+ * The `image` key of the service in the folder's figala.toml: such a service runs a ready image, there is nothing to build.
+ * Before sign-in the platform applies the file's primary service to the only one there is, even under another name (its
+ * packages/core/src/sandbox-konfig.ts), so the same service of the file counts here.
+ */
+function tomlImage(dir: string, service: string, sandbox: boolean): string | null {
+  const t = readToml(dir) as { services?: Record<string, { type?: unknown; image?: unknown; primary?: unknown }> } | null;
+  const addressed = Object.values(t?.services ?? {}).filter((s) => ["web", "static", "image"].includes(String(s?.type ?? "web")));
+  const image = (sandbox ? addressed.find((s) => s.primary) ?? addressed[0] : t?.services?.[service])?.image;
+  return typeof image === "string" ? image : null;
+}
+
+/** Runs the service: the ready image of figala.toml (deployed by the config, or again on request), or the uploaded folder. */
+async function run(ctx: Ctx, api: Api, dir: string, svc: { id: string; name: string }, config: Applied | null, sandbox = false): Promise<Run> {
+  const image = config ? tomlImage(dir, svc.name, sandbox) : null;
+  if (!image) return uploadAndBuild(ctx, api, dir, svc.id);
+  const err = config!.image_errors.find((e) => e.service_id === svc.id);
+  if (err) throw new CliError(err.message, EXIT.error, { code: err.code, service: svc.name, image });
+  ctx.out.info(`${svc.name} runs the image ${image}: no build, the folder is not uploaded`);
+  const started = config!.deployments.find((d) => d.service_id === svc.id);
+  const id = started?.deployment_id ?? (await api.request<any>("POST", `/v1/services/${svc.id}/deployments`, { body: {} })).data.id as string;
+  return { build_id: null, deployment_id: id, cold: null };
+}
+
+async function uploadAndBuild(ctx: Ctx, api: Api, dir: string, serviceId: string): Promise<Run> {
   const packed = await packFolder(dir);
   try {
     if (packed.skipped.env.length) ctx.out.info(`left out (secrets stay on this machine): ${packed.skipped.env.join(", ")}`);
@@ -72,7 +101,7 @@ export async function finish(ctx: Ctx, api: Api, r: { build_id: string | null; d
   });
 }
 
-async function deployAsSandbox(ctx: Ctx, dir: string, _flags: Omit<DeployFlags, "wait" | "timeoutSec">): Promise<Started> {
+async function deployAsSandbox(ctx: Ctx, dir: string, flags: Omit<DeployFlags, "wait" | "timeoutSec">): Promise<Started> {
   let s = ctx.sandbox && new Date(ctx.sandbox.expires_at).getTime() > Date.now() + 60_000 ? ctx.sandbox : null;
   let api = s ? ctx.sandboxApi() : null;
   if (s && api) {
@@ -96,15 +125,20 @@ async function deployAsSandbox(ctx: Ctx, dir: string, _flags: Omit<DeployFlags, 
     ctx.out.info(`not signed in: deploying without an account (it lives until ${s.expires_at}; only the person who claims it can see it)`);
     api = new Api({ base: ctx.apiBase, auth: { kind: "sandbox", bearer: s.token }, userAgent: ctx.userAgent, fetch: ctx.fetch });
   }
-  const r = await uploadAndBuild(ctx, api, dir, s.service_id);
-  return { api, r, extra: { url: s.url, sandbox: { id: s.id, expires_at: s.expires_at, claimed: false },
+  // figala.toml applies here too (database, variables, Dockerfile, health): the sandbox token may write its own project.
+  const config = await applyToml(ctx, api, dir, s.project_id);
+  const svc = config ? pickService(await overview(api, s.project_id), flags.service, s.service_id) : { id: s.service_id, name: "web" };
+  const r = await run(ctx, api, dir, svc, config, true);
+  return { api, r, extra: { url: s.url, ...configOut(config), sandbox: { id: s.id, expires_at: s.expires_at, claimed: false },
     next_step: "Nobody can see the app until it is claimed: run `figala claim` and give the user the claim_url." } as Record<string, unknown> };
 }
 
 export const claimedError = () => new CliError("this folder's deployment was claimed; the sandbox token no longer works", EXIT.login,
   { code: "sandbox.claimed", next_step: "Sign in to continue: run `figala login` and give the user the link it prints, then deploy again." });
 
-export type Started = { api: Api; r: Awaited<ReturnType<typeof uploadAndBuild>>; extra: Record<string, unknown> };
+const configOut = (c: Applied | null) => c ? { config: { applied: true, changes: c.changes, warnings: c.warnings } } : {};
+
+export type Started = { api: Api; r: Run; extra: Record<string, unknown> };
 
 /** `figala deploy`: start, then wait until live or failed. */
 export async function deploy(ctx: Ctx, flags: DeployFlags) {
@@ -145,19 +179,19 @@ export async function startDeploy(ctx: Ctx, flags: Omit<DeployFlags, "wait" | "t
   const env = flags.env ? pickEnvironment(o, flags.env) : null;
   const svc = env ? pickService({ ...o, services: o.services.filter((s) => s.environment_id === env.id) }, flags.service)
     : pickService(o, flags.service, ctx.link?.service_id);
-  const r = await uploadAndBuild(ctx, api, dir, svc.id);
-  return { api, r, extra: { project: { id: o.id, slug: o.slug }, service: { id: svc.id, name: svc.name }, url: svc.urls[0] ?? o.url, ...(config ? { config } : {}) } };
+  const r = await run(ctx, api, dir, svc, config);
+  return { api, r, extra: { project: { id: o.id, slug: o.slug }, service: { id: svc.id, name: svc.name }, url: svc.urls[0] ?? o.url, ...configOut(config) } };
 }
 
 /** The folder's figala.toml onto the project before the build (05. fejezet 5.6); null when the folder has none. */
-async function applyToml(ctx: Ctx, api: Api, dir: string, projectId: string) {
+async function applyToml(ctx: Ctx, api: Api, dir: string, projectId: string): Promise<Applied | null> {
   const file = join(dir, "figala.toml");
   if (!existsSync(file)) return null;
-  const a = (await api.request<{ changes: string[]; warnings: string[]; requires: string }>("PUT", `/v1/projects/${projectId}/config`,
+  const a = (await api.request<Partial<Applied> & { requires: string }>("PUT", `/v1/projects/${projectId}/config`,
     { raw: new TextEncoder().encode(readFileSync(file, "utf8")), contentType: "application/toml" })).data;
   for (const c of a.changes ?? []) ctx.out.info(`figala.toml: ${c}`);
   for (const w of a.warnings ?? []) ctx.out.info(`figala.toml (warning): ${w}`);
-  return { applied: true, changes: a.changes ?? [], warnings: a.warnings ?? [] };
+  return { applied: true, changes: a.changes ?? [], warnings: a.warnings ?? [], deployments: a.deployments ?? [], image_errors: a.image_errors ?? [] };
 }
 
 /** FIGALA_TOKEN=fsb_…: the sandbox token given from outside (for example by an agent host), without .figala/sandbox.json. */
@@ -165,9 +199,10 @@ async function deployWithSandboxToken(ctx: Ctx, api: Api, dir: string, flags: Om
   const me = (await api.request<any>("GET", "/v1/me")).data;
   const projectId = me?.auth?.project_ids?.[0];
   if (!projectId) throw claimedError();
+  const config = await applyToml(ctx, api, dir, projectId);
   const o = await overview(api, projectId);
   const svc = pickService(o, flags.service);
-  const r = await uploadAndBuild(ctx, api, dir, svc.id);
-  return { api, r, extra: { url: svc.urls[0] ?? o.url, sandbox: { project_id: projectId, claimed: false },
+  const r = await run(ctx, api, dir, svc, config, true);
+  return { api, r, extra: { url: svc.urls[0] ?? o.url, ...configOut(config), sandbox: { project_id: projectId, claimed: false },
     next_step: "Nobody can see the app until it is claimed: run `figala claim` and give the user the claim_url." } };
 }

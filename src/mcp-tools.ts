@@ -6,6 +6,7 @@ import { bovitmenyJegyzek, bovitmenyTelepites, WpHiba, wpEllenoriz, wpParancs, t
 import { Api, apiError } from "./api.ts";
 import { type Ctx, currentProject, defaultPlan, listProjects, overview, pickEnvironment, pickService, signedIn } from "./context.ts";
 import { sinceToIso } from "./commands/logs.ts";
+import { ComposeError, composeToFigala } from "./compose.ts";
 import { suggestProjectName } from "./detect.ts";
 import { CliError, EXIT } from "./output.ts";
 
@@ -143,6 +144,16 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
       return { ...p, ...(p.checkout_url ? { next_step: p.next_step ?? "The project is on the free plan and can deploy now; give the user checkout_url to move it to the requested plan." } : {}) };
     }),
     validate_config: h(async (ctx, a) => {
+      if (a.compose !== undefined) {
+        if (a.config !== undefined) throw new CliError("give config or compose, not both", EXIT.usage, { code: "config.one_source" });
+        try {
+          return { ...composeToFigala(a.compose, { ...(a.project ? { project: a.project } : {}) }),
+            next_step: "Save toml as figala.toml (or apply it with the CLI: `figala deploy`), tell the user the notes, and set the variables in set_after with set_env after the first deploy." };
+        } catch (e) {
+          if (e instanceof ComposeError) throw new CliError(e.message, EXIT.usage, { code: "config.compose_invalid", next_step: "Fix the Compose file and call again." });
+          throw e;
+        }
+      }
       if (a.config === undefined && !o.readConfig) {
         throw new CliError("pass config: the figala.toml text", EXIT.usage, { code: "config.text_required", next_step: "Pass the figala.toml text as config; the remote server cannot read local files." });
       }

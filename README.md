@@ -25,7 +25,7 @@ and other musl systems `apk add libstdc++ libgcc` first), or `brew install getfi
 | `figala whoami` | The user, the organization, the scopes. |
 | `figala orgs [use <slug>]` | The organizations; sets the default one. |
 | `figala projects` | The organization's projects. |
-| `figala init` | Writes `figala.toml` from what the folder looks like. |
+| `figala init` | Writes `figala.toml` from the folder's Docker Compose file (`--from <file>` for another one), or from what the folder looks like. |
 | `figala link [project]` | Links the folder to a project. |
 | `figala status` | The project's services and their deployments. |
 | `figala logs [-f] [--since 1h] [-q text]` | The service's log; `--build` for the build log. With `--json`, `-f` prints one JSON object per line. |

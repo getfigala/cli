@@ -69,6 +69,57 @@ describe("deploy before sign-in (sandbox)", () => {
     expect(r.stdout).not.toContain("fsb_testtoken");
   });
 
+  it("figala.toml applies before sign-in too: the config first, then the upload to the project's service; what is left out is reported", async () => {
+    writeFileSync(join(dir, "figala.toml"), '[services.app]\nprimary = true\n[databases.db]\nengine = "postgres"\n');
+    const api = fakeApi({ ...sandboxRoutes(),
+      "PUT /v1/projects/prj_1/config": () => json({ data: { changes: ["db: new Postgres database"], warnings: ["jobs: the worker service is not available before sign-in"], requires: "redeploy" } }),
+      "GET /v1/projects/prj_1": () => json({ data: { id: "prj_1", slug: "sb-1", url: "u", environments: [], services: [{ id: "svc_1", name: "app", type: "web", primary: true, urls: [], environment_id: "env_1" }] } }) });
+    const r = await run(["deploy", "--json"], api);
+    expect(r.code).toBe(0);
+    expect(r.out.config).toEqual({ applied: true, changes: ["db: new Postgres database"], warnings: ["jobs: the worker service is not available before sign-in"] });
+    const put = api.of("PUT", "/v1/projects/prj_1/config")[0]!;
+    expect(put.auth).toBe("Bearer fsb_testtoken");
+    expect(put.type).toBe("application/toml");
+    expect(api.of("POST", "/v1/services/svc_1/uploads")).toHaveLength(1);
+  });
+
+  it("a service with a ready image: nothing is uploaded; the deployment of the config, or a new one when the image did not change", async () => {
+    writeFileSync(join(dir, "figala.toml"), '[services.web]\ntype = "image"\nimage = "docker.io/neosmemo/memos:26.11.3"\n');
+    const o = () => json({ data: { id: "prj_1", slug: "sb-1", url: "u", environments: [], services: [{ id: "svc_1", name: "web", type: "image", primary: true, urls: [], environment_id: "env_1" }] } });
+    let first = true;
+    const api = fakeApi({ ...sandboxRoutes(), "GET /v1/projects/prj_1": o,
+      "PUT /v1/projects/prj_1/config": () => { const d = first ? [{ deployment_id: "dep_1", service_id: "svc_1" }] : []; first = false; return json({ data: { changes: [], warnings: [], requires: "none", ...(d.length ? { deployments: d } : {}) } }); },
+      "POST /v1/services/svc_1/deployments": () => json({ data: { id: "dep_1" } }, 202) });
+    const r = await run(["deploy", "--json"], api);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatchObject({ status: "live", deployment_id: "dep_1", build_id: null });
+    expect(api.of("POST", "/v1/services/svc_1/deployments")).toHaveLength(0);
+    expect((await run(["deploy", "--json"], api)).code).toBe(0);
+    expect(api.of("POST", "/v1/services/svc_1/deployments")).toHaveLength(1);
+    expect(api.of("POST", "/v1/services/svc_1/uploads")).toHaveLength(0);
+  });
+
+  it("a ready image under another service name in the file still means no build: before sign-in there is one service", async () => {
+    writeFileSync(join(dir, "figala.toml"), '[services.jobs]\ntype = "worker"\n[services.vikunja]\ntype = "image"\nprimary = true\nimage = "docker.io/vikunja/vikunja:2.9.1"\n');
+    const api = fakeApi({ ...sandboxRoutes(),
+      "GET /v1/projects/prj_1": () => json({ data: { id: "prj_1", slug: "sb-1", url: "u", environments: [], services: [{ id: "svc_1", name: "memos", type: "image", primary: true, urls: [], environment_id: "env_1" }] } }),
+      "PUT /v1/projects/prj_1/config": () => json({ data: { changes: [], warnings: [], requires: "none", deployments: [{ deployment_id: "dep_1", service_id: "svc_1" }] } }) });
+    const r = await run(["deploy", "--json"], api);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatchObject({ deployment_id: "dep_1", build_id: null });
+    expect(api.of("POST", "/v1/services/svc_1/uploads")).toHaveLength(0);
+  });
+
+  it("an image that cannot be pulled stops with the platform's code", async () => {
+    writeFileSync(join(dir, "figala.toml"), '[services.web]\ntype = "image"\nimage = "docker.io/x/none:1"\n');
+    const api = fakeApi({ ...sandboxRoutes(),
+      "GET /v1/projects/prj_1": () => json({ data: { id: "prj_1", slug: "sb-1", url: "u", environments: [], services: [{ id: "svc_1", name: "web", type: "image", primary: true, urls: [], environment_id: "env_1" }] } }),
+      "PUT /v1/projects/prj_1/config": () => json({ data: { changes: [], warnings: [], requires: "none", image_errors: [{ service_id: "svc_1", code: "image.not_found", message: "No such image." }] } }) });
+    const r = await run(["deploy", "--json"], api);
+    expect(r.code).toBe(1);
+    expect(r.out.error).toMatchObject({ code: "image.not_found", image: "docker.io/x/none:1" });
+  });
+
   it("reuses the folder's sandbox on the next deploy", async () => {
     const api = fakeApi(sandboxRoutes());
     await run(["deploy", "--json"], api);
@@ -358,6 +409,33 @@ describe("packing and the rest", () => {
     expect(r.out).toMatchObject({ project: "my-app", detected: { framework: "express" } });
     expect(readFileSync(join(dir, "figala.toml"), "utf8")).toMatch(/project = "my-app"/);
     expect((await run(["init", "--json"], api)).code).toBe(2);
+    expect(api.calls).toHaveLength(0);
+  });
+
+  it("init with a Dockerfile: the key and the exposed port, without the detected build and start commands", async () => {
+    writeFileSync(join(dir, "Dockerfile"), "FROM node:22-slim\nEXPOSE 3000\nEXPOSE 8080/tcp\nCMD [\"node\", \"server.js\"]\n");
+    const r = await run(["init", "--name", "minta", "--json"], fakeApi({}));
+    expect(r.code).toBe(0);
+    const t = readFileSync(join(dir, "figala.toml"), "utf8");
+    expect(t).toContain('dockerfile = "Dockerfile"\nport = 8080\n');
+    expect(t).not.toMatch(/^(build|start) =/m);
+  });
+
+  it("init converts the folder's Compose file; a development database alone does not replace the folder; --from takes any file", async () => {
+    const api = fakeApi({});
+    writeFileSync(join(dir, "compose.yml"), "services:\n  db: { image: 'postgres:18' }\n");
+    const dev = await run(["init", "--json"], api);
+    expect(dev.out).toMatchObject({ detected: { framework: "express" } });
+    expect(dev.stderr).toMatch(/only supporting services/);
+    writeFileSync(join(dir, "docker-compose.prod.yml"), "services:\n  app: { build: ., ports: ['80:3000'], environment: { DATABASE_URL: 'postgres://u:p@db/x', STRIPE_SECRET_KEY: 'sk_x' } }\n  db: { image: 'postgres:18' }\n");
+    const r = await run(["init", "--force", "--from", "docker-compose.prod.yml", "--json"], api);
+    expect(r.code).toBe(0);
+    expect(r.out).toMatchObject({ project: "my-app", web: "app", services: { app: "app", db: "db" }, set_after: { app: ["STRIPE_SECRET_KEY"] } });
+    const toml = readFileSync(join(dir, "figala.toml"), "utf8");
+    expect(toml).toMatch(/project = "my-app"/);
+    expect(toml).toContain('DATABASE_URL = "${{db.DATABASE_URL}}"');
+    expect(toml).not.toContain("sk_x");
+    expect((await run(["init", "--force", "--from", "nincs.yml", "--json"], api)).out.error.code).toBe("init.compose_invalid");
     expect(api.calls).toHaveLength(0);
   });
 

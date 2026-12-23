@@ -98,10 +98,11 @@ const COMMANDS: Record<string, Command> = {
   buckets: { summary: "File storage: list, delete (asks first, permanent); create it in figala.toml", usage: "figala buckets [list | delete <name> --yes]",
     options: { project: TARGET.project! }, run: (ctx, v, a) => buckets(ctx, a, { project: str(v.project), yes: !!v.yes }) },
   init: {
-    summary: "Write figala.toml from what the folder looks like (no API call)",
-    usage: "figala init [--name <name>] [--force]",
-    options: { name: { type: "string", desc: "project name (default: from package.json or the folder)" }, force: { type: "boolean", desc: "overwrite figala.toml" } },
-    run: (ctx, v) => init(ctx, { name: str(v.name), force: !!v.force }),
+    summary: "Write figala.toml from the folder's Docker Compose file, or from what the folder looks like (no API call)",
+    usage: "figala init [--name <name>] [--from <compose file>] [--force]",
+    options: { name: { type: "string", desc: "project name (default: from package.json or the folder)" },
+      from: { type: "string", desc: "the Compose file to convert (default: compose.yaml or docker-compose.yml in the folder)" }, force: { type: "boolean", desc: "overwrite figala.toml" } },
+    run: (ctx, v) => init(ctx, { name: str(v.name), from: str(v.from), force: !!v.force }),
   },
   link: { summary: "Link this folder to a project", usage: "figala link [<project slug or id>]", options: {}, run: (ctx, _v, a) => link(ctx, a[0]) },
   status: {

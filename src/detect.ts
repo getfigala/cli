@@ -43,7 +43,22 @@ function pythonDependencies(dir: string): Set<string> {
   return names;
 }
 
+/** The port of the last EXPOSE line in the Dockerfile (`EXPOSE 8080/tcp`); null without one, or when it is a variable. */
+function exposedPort(dir: string): number | null {
+  const p = join(dir, "Dockerfile");
+  if (!existsSync(p)) return null;
+  const port = Number([...readFileSync(p, "utf8").matchAll(/^[ \t]*EXPOSE[ \t]+(\d{1,5})(?:\/tcp)?\b/gim)].at(-1)?.[1] ?? 0);
+  return port >= 1 && port <= 65535 ? port : null;
+}
+
 export function detectProject(dir: string): Detected {
+  const r = detectApp(dir);
+  if (!r.dockerfile) return r;
+  // A static site in a Dockerfile runs its own server, so it is a web service.
+  return { ...r, type: "web", port: exposedPort(dir) ?? r.port };
+}
+
+function detectApp(dir: string): Detected {
   const r: Detected = { runtime: null, framework: null, type: "web", port: null, packageManager: null, start: null, build: null,
     wantsPostgres: false, packageName: null, dockerfile: existsSync(join(dir, "Dockerfile")) };
   const pkg = readJson(join(dir, "package.json"));
@@ -98,10 +113,11 @@ export function renderToml(project: string, f: Detected): string {
     "# Secrets do not belong here; set them with `figala env set` instead.",
     `project = ${q(project)}`, "", "[services.web]", `type = ${q(f.type)}`, "primary = true",
   ];
-  if (f.build) lines.push(`build = ${q(f.build)}`);
-  if (f.start && f.type !== "static") lines.push(`start = ${q(f.start)}`);
+  // With a Dockerfile the image brings its own build and start commands.
+  if (f.dockerfile) lines.push('dockerfile = "Dockerfile"');
+  if (f.build && !f.dockerfile) lines.push(`build = ${q(f.build)}`);
+  if (f.start && !f.dockerfile && f.type !== "static") lines.push(`start = ${q(f.start)}`);
   if (f.port && f.type !== "static") lines.push(`port = ${f.port}`);
-  if (f.dockerfile) lines.push("# A Dockerfile was found; the build uses it.");
   if (f.wantsPostgres) lines.push("", "[services.web.env]", 'DATABASE_URL = "${{db.DATABASE_URL}}"', "", "[databases.db]", 'engine = "postgres"');
   return `${lines.join("\n")}\n`;
 }

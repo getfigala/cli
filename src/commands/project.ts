@@ -1,6 +1,7 @@
 // The project commands: init, link, projects, status, open, whoami, orgs.
-import { existsSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { COMPOSE_FILES, COMPOSE_MAX, ComposeError, type ComposeResult, composeToFigala } from "../compose.ts";
 import { readConfig, writeConfig, writeLink } from "../config.ts";
 import { type Ctx, confirm, currentProject, listProjects, locateProject, overview, signedIn } from "../context.ts";
 import { detectProject, projectNameProblems, renderToml, suggestProjectName } from "../detect.ts";
@@ -8,8 +9,30 @@ import { openBrowser } from "../login.ts";
 import { CliError, EXIT, UsageError } from "../output.ts";
 import { claimStatus } from "./claim.ts";
 
-/** `figala init [--name n] [--force]`: writes figala.toml from what the folder looks like. No API call. */
-export async function init(ctx: Ctx, flags: { name?: string | undefined; force: boolean }) {
+/** The Compose file of the folder, converted. Without --from a file that only has supporting services (a development
+ *  database next to the app) does not describe the app: the folder does. */
+function fromCompose(ctx: Ctx, from: string | undefined, project: string): { file: string; compose: ComposeResult } | null {
+  const file = from ? resolve(ctx.root, from) : COMPOSE_FILES.map((f) => join(ctx.root, f)).find((f) => existsSync(f));
+  if (!file) return null;
+  const refuse = (message: string, next_step: string) => new CliError(message, EXIT.usage, { code: "init.compose_invalid", path: file, next_step });
+  if (!existsSync(file) || !statSync(file).isFile()) throw refuse(`no such file: ${from}`, "Pass the path of a Docker Compose file, relative to this folder.");
+  if (dirname(file) !== resolve(ctx.root)) ctx.out.info("The paths in the Compose file are relative to its own folder: check `root` and `dockerfile` in figala.toml.");
+  try {
+    if (statSync(file).size > COMPOSE_MAX) throw new ComposeError(`the file is larger than ${COMPOSE_MAX / 1024} KiB`);
+    const compose = composeToFigala(readFileSync(file, "utf8"), { project });
+    if (from || compose.web) return { file, compose };
+    ctx.out.info(`${basename(file)} has only supporting services, so figala.toml describes the folder. To convert it anyway: figala init --from ${basename(file)}`);
+    return null;
+  } catch (e) {
+    if (!(e instanceof ComposeError)) throw e;
+    if (from) throw refuse(`${basename(file)}: ${e.message}`, "Fix the Compose file, or run `figala init` without --from.");
+    ctx.out.info(`${basename(file)} was not used: ${e.message}`);
+    return null;
+  }
+}
+
+/** `figala init [--name n] [--from compose.yml] [--force]`: writes figala.toml from the Compose file, or from what the folder looks like. No API call. */
+export async function init(ctx: Ctx, flags: { name?: string | undefined; from?: string | undefined; force: boolean }) {
   const file = join(ctx.root, "figala.toml");
   if (existsSync(file) && !flags.force) {
     throw new CliError("figala.toml already exists", EXIT.usage, { code: "init.exists", path: file, next_step: "Edit it, or pass --force to write it again." });
@@ -19,6 +42,17 @@ export async function init(ctx: Ctx, flags: { name?: string | undefined; force: 
   if (!name) throw new UsageError("cannot derive a project name from the folder; pass --name <name>");
   const problems = projectNameProblems(name);
   if (problems.length) throw new CliError(`the project name ${name} ${problems.join(", ")}`, EXIT.usage, { code: "init.invalid_name" });
+  const c = fromCompose(ctx, flags.from, name);
+  if (c) {
+    writeFileSync(file, c.compose.toml);
+    const { services, set_after, notes, web } = c.compose;
+    const later = Object.entries(set_after).flatMap(([s, keys]) => keys.map((k) => `figala env set ${k} --service ${s} --stdin`));
+    ctx.out.result({ path: file, project: name, source: c.file, web, services, set_after, notes,
+      next_step: `Read the notes and check figala.toml, then \`figala deploy\`.${later.length ? " After it, set the variables in set_after, then `figala redeploy`." : ""}` },
+      [`Wrote ${file} from ${basename(c.file)}.`, ...notes.map((n) => `${n.level === "warning" ? "! " : "  "}${n.service ? `${n.service}: ` : ""}${n.message}`),
+        ...(later.length ? ["Set after the first deploy:", ...later.map((l) => `  ${l}`)] : []), "Next: figala deploy"].join("\n"));
+    return EXIT.ok;
+  }
   writeFileSync(file, renderToml(name, d));
   ctx.out.result({ path: file, project: name, detected: d, next_step: "Check figala.toml, then `figala deploy`." },
     `Wrote ${file} (${d.framework ?? d.runtime ?? "unknown"}${d.wantsPostgres ? ", Postgres" : ""}). Next: figala deploy`);

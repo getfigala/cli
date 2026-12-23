@@ -4,7 +4,7 @@
 # Downloads the binary for this machine from the GitHub Release (getfigala/cli), checks it against SHA256SUMS, and puts it
 # in ~/.figala/bin. It changes no shell startup file: if that folder is not on PATH, it prints the line to add.
 #
-#   FIGALA_VERSION=0.2.1       a given version (default: the latest)
+#   FIGALA_VERSION=0.3.0       a given version (default: the latest)
 #   FIGALA_INSTALL_DIR=<dir>   where to put it (default: ~/.figala/bin)
 #
 # Windows: npm install -g figala (or the .zip from the release page).

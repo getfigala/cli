@@ -81,16 +81,21 @@ export async function signedIn(ctx: Ctx): Promise<Api> {
   return api;
 }
 
-/** The `project` key of figala.toml in the project folder, if any. */
-export function tomlProject(root: string): string | null {
+/** figala.toml of the folder, parsed (the server checks the content); null when the folder has none. */
+export function readToml(root: string): Record<string, unknown> | null {
   const p = join(root, "figala.toml");
   if (!existsSync(p)) return null;
   try {
-    const t = parseToml(readFileSync(p, "utf8")) as { project?: unknown };
-    return typeof t.project === "string" ? t.project : null;
+    return parseToml(readFileSync(p, "utf8"));
   } catch (e) {
     throw new CliError(`figala.toml is not valid TOML: ${(e as Error).message.split("\n")[0]}`, EXIT.usage);
   }
+}
+
+/** The `project` key of figala.toml in the project folder, if any. */
+export function tomlProject(root: string): string | null {
+  const t = readToml(root);
+  return typeof t?.project === "string" ? t.project : null;
 }
 
 export interface ProjectSummary { id: string; slug: string; name: string; plan: string; url: string; status: string }

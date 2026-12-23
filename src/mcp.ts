@@ -29,7 +29,7 @@ function inside(ctx: Ctx, folder: string | undefined) {
 
 async function deployFolder(ctx: Ctx, a: A): Promise<A> {
   const s = await startDeploy(ctx, { dir: inside(ctx, a.folder), project: a.project, service: a.service, env: a.environment });
-  const out: A = { deployment_id: s.r.deployment_id, build_id: s.r.build_id, files: s.r.upload.files, ...s.extra, next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
+  const out: A = { deployment_id: s.r.deployment_id, build_id: s.r.build_id, ...(s.r.upload ? { files: s.r.upload.files } : {}), ...s.extra, next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
   const sb = s.extra.sandbox as { id?: string } | undefined;
   if (sb?.id) {
     // Before sign-in: only the user can see the app; the claim link is for them.
