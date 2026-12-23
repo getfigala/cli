@@ -439,6 +439,24 @@ describe("packing and the rest", () => {
     expect(api.calls).toHaveLength(0);
   });
 
+  it("init --from in a subfolder of a repository reads the file where the user stands; a reserved package name gives way to the folder's", async () => {
+    const api = fakeApi({});
+    const repo = join(dir, "webshop"), sub = join(repo, "deploy");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(sub);
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "app" }));
+    writeFileSync(join(sub, "stack.yml"), "services: { web: { image: 'nginx:1.29', ports: ['80:80'] } }\n");
+    const r = await run(["init", "--from", "stack.yml", "--json"], api, {}, { cwd: sub });
+    expect(r.out).toMatchObject({ path: join(repo, "figala.toml"), project: "webshop", source: join(sub, "stack.yml") });
+    // Still found from the repository's root when the current folder does not have it.
+    expect((await run(["init", "--force", "--from", "deploy/stack.yml", "--json"], api, {}, { cwd: sub })).code).toBe(0);
+    const own = join(dir, "api");
+    mkdirSync(join(own, ".git"), { recursive: true });
+    const bad = await run(["init", "--json"], api, {}, { cwd: own });
+    expect(bad.code).toBe(2);
+    expect(bad.out.error.message).toMatch(/"api" is a reserved name\. Pass --name/);
+  });
+
   it("status without sign-in and without a sandbox exits with 3", async () => {
     const r = await run(["status", "--json"], fakeApi({}));
     expect(r.code).toBe(3);

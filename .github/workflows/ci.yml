@@ -45,8 +45,9 @@ jobs:
       - name: Runs, and reads a Compose file
         run: |
           set -eu
-          mkdir try && cd try
+          # Outside the repository: the project root is the nearest folder with .git or figala.toml.
+          F="$PWD/dist/release/host/figala"; cd "$(mktemp -d)"
           printf 'services:\n  web:\n    image: nginx:1.29\n    ports: ["80:80"]\n' > docker-compose.yml
-          ../dist/release/host/figala --version
-          ../dist/release/host/figala init --from docker-compose.yml --json
+          "$F" --version
+          "$F" init --from docker-compose.yml --name smoke-test --json
           grep -q nginx figala.toml

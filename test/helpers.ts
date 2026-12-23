@@ -49,11 +49,11 @@ export function folders() {
 }
 
 export async function runIn(f: { cfg: string; dir: string }, args: string[], api: ReturnType<typeof fakeApi>, env: Record<string, string> = {}, stdin?: string,
-  more: { stdout?: (s: string) => void; stopped?: () => Promise<void>; sleep?: (ms: number) => Promise<void> } = {}) {
+  more: { cwd?: string; stdout?: (s: string) => void; stopped?: () => Promise<void>; sleep?: (ms: number) => Promise<void> } = {}) {
   let stdout = "";
   let stderr = "";
   const code = await main(args, { FIGALA_CONFIG_DIR: f.cfg, FIGALA_NO_KEYCHAIN: "1", FIGALA_API_URL: API, ...env }, {
-    stdout: (s) => { stdout += s; more.stdout?.(s); }, stderr: (s) => { stderr += s; }, fetch: api.f, sleep: more.sleep ?? (async () => {}), cwd: f.dir, tty: { in: false, out: false },
+    stdout: (s) => { stdout += s; more.stdout?.(s); }, stderr: (s) => { stderr += s; }, fetch: api.f, sleep: more.sleep ?? (async () => {}), cwd: more.cwd ?? f.dir, tty: { in: false, out: false },
     ...(stdin !== undefined ? { readStdin: async () => stdin } : {}), ...(more.stopped ? { stopped: more.stopped } : {}),
   });
   const lines = stdout.trim().split("\n").filter(Boolean);

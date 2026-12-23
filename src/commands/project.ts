@@ -12,7 +12,9 @@ import { claimStatus } from "./claim.ts";
 /** The Compose file of the folder, converted. Without --from a file that only has supporting services (a development
  *  database next to the app) does not describe the app: the folder does. */
 function fromCompose(ctx: Ctx, from: string | undefined, project: string): { file: string; compose: ComposeResult } | null {
-  const file = from ? resolve(ctx.root, from) : COMPOSE_FILES.map((f) => join(ctx.root, f)).find((f) => existsSync(f));
+  // A path the user types is relative to where they stand; the project root (the repository) is only the second guess.
+  const typed = from ? [ctx.options.cwd ?? process.cwd(), ctx.root].map((d) => resolve(d, from)) : [];
+  const file = from ? typed.find((f) => existsSync(f)) ?? typed[0]! : COMPOSE_FILES.map((f) => join(ctx.root, f)).find((f) => existsSync(f));
   if (!file) return null;
   const refuse = (message: string, next_step: string) => new CliError(message, EXIT.usage, { code: "init.compose_invalid", path: file, next_step });
   if (!existsSync(file) || !statSync(file).isFile()) throw refuse(`no such file: ${from}`, "Pass the path of a Docker Compose file, relative to this folder.");
@@ -38,8 +40,9 @@ export async function init(ctx: Ctx, flags: { name?: string | undefined; from?: 
     throw new CliError("figala.toml already exists", EXIT.usage, { code: "init.exists", path: file, next_step: "Edit it, or pass --force to write it again." });
   }
   const d = detectProject(ctx.root);
-  const name = flags.name ?? suggestProjectName(d.packageName ?? basename(ctx.root));
-  if (!name) throw new UsageError("cannot derive a project name from the folder; pass --name <name>");
+  const names = [d.packageName, basename(ctx.root)].filter((n): n is string => Boolean(n));
+  const name = flags.name ?? names.map(suggestProjectName).find(Boolean);
+  if (!name) throw new UsageError(`cannot derive a project name from ${ctx.root}: ${names.map((n) => `"${n}" ${projectNameProblems(n).join(", ") || "is not usable"}`).join("; ")}. Pass --name <name>.`);
   const problems = projectNameProblems(name);
   if (problems.length) throw new CliError(`the project name ${name} ${problems.join(", ")}`, EXIT.usage, { code: "init.invalid_name" });
   const c = fromCompose(ctx, flags.from, name);

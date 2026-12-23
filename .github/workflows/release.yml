@@ -76,7 +76,7 @@ jobs:
           else
             ./figala --version && ./figala help --json > /dev/null
             printf 'services:\n  web:\n    image: nginx:1.29\n    ports: ["80:80"]\n' > docker-compose.yml
-            ./figala init --from docker-compose.yml --json && grep -q nginx figala.toml
+            ./figala init --from docker-compose.yml --name smoke-test --json && grep -q nginx figala.toml
           fi
 
   macos:
