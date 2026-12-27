@@ -9,7 +9,7 @@
 //   figala buckets put <name> <file> [<key>]
 //   figala buckets delete <name> --yes
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { basename, extname, resolve } from "node:path";
 import type { Api } from "../api.ts";
 import { type Ctx, confirm, projectTarget } from "../context.ts";
 import { CliError, EXIT, table, UsageError } from "../output.ts";
@@ -36,6 +36,18 @@ const size = (n: number | null | undefined) => {
   const i = Math.min(4, Math.floor(Math.log2(n) / 10));
   return `${(n / 1024 ** i).toFixed(n / 1024 ** i < 10 ? 1 : 0)} ${["B", "KB", "MB", "GB", "TB"][i]}`;
 };
+/** The type a browser needs from a public file: the storage serves what the upload said, and nothing if it said nothing
+ *  (an SVG or a stylesheet without a type does not work on a page). */
+const TYPES: Record<string, string> = {
+  html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8",
+  txt: "text/plain; charset=utf-8", md: "text/markdown; charset=utf-8", csv: "text/csv; charset=utf-8", xml: "application/xml", json: "application/json", webmanifest: "application/manifest+json", wasm: "application/wasm",
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif", svg: "image/svg+xml", ico: "image/x-icon",
+  woff: "font/woff", woff2: "font/woff2", ttf: "font/ttf", otf: "font/otf",
+  mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime", mp3: "audio/mpeg", m4a: "audio/mp4", wav: "audio/wav", ogg: "audio/ogg",
+  pdf: "application/pdf", zip: "application/zip", gz: "application/gzip",
+};
+export const typeOf = (key: string) => TYPES[extname(key).slice(1).toLowerCase()] ?? "application/octet-stream";
+
 /** 5 GB is the limit of one upload to S3-compatible storage; the CLI reads the file into memory, so it stops earlier. */
 const PUT_MAX = 1024 ** 3;
 
@@ -75,7 +87,7 @@ export async function buckets(ctx: Ctx, args: string[], flags: { project?: strin
       if (statSync(file).size > PUT_MAX) throw new CliError("one file is at most 1 GB here", EXIT.usage, { code: "file.too_large", next_step: "Use an S3 client with the bucket's credentials for larger files." });
       const key = !b ? basename(file) : b.endsWith("/") ? `${b.replace(/^\/+/, "")}${basename(file)}` : b.replace(/^\/+/, "");
       const l = await fileLink(api, s.id, key, true), bytes = readFileSync(file);
-      const res = await ctx.fetch(l.url, { method: "PUT", body: bytes as NonNullable<RequestInit["body"]> });
+      const res = await ctx.fetch(l.url, { method: "PUT", headers: { "content-type": typeOf(key) }, body: bytes as NonNullable<RequestInit["body"]> });
       if (!res.ok) throw new CliError(`the file storage answered ${res.status}`, EXIT.error, { code: "bucket.storage_unavailable", retryable: true, next_step: "Try again." });
       ctx.out.result({ bucket: s.name, key, bytes: bytes.length, ...(s.public_url ? { url: `${s.public_url.replace(/\/$/, "")}/${key.split("/").map(encodeURIComponent).join("/")}` } : {}) }, `${key} (${size(bytes.length)}) uploaded to ${s.name}.`);
       return EXIT.ok;

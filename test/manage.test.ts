@@ -3,6 +3,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { typeOf } from "../src/commands/buckets.ts";
 import { type Ctx, makeCtx } from "../src/context.ts";
 import { toolHandlers } from "../src/mcp-tools.ts";
 import { makeOut } from "../src/output.ts";
@@ -111,6 +112,9 @@ describe("the files of a bucket", () => {
     const put = a.of("PUT", "/img/logo.png")[0]!;
     // The signed address goes to the storage: our token must not travel with it.
     expect([put.raw!.toString(), put.auth]).toEqual(["PNG", null]);
+    // A public file is served with the type of the upload: without it an SVG or a stylesheet does not work on a page.
+    expect(put.type).toBe("image/png");
+    expect(["a/b.SVG", "site.css", "adat", "x.tar.gz"].map(typeOf)).toEqual(["image/svg+xml", "text/css; charset=utf-8", "application/octet-stream", "application/gzip"]);
   });
 });
 

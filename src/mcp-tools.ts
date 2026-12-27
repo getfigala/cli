@@ -7,7 +7,7 @@ import { type ReadFile, agencyHandlers } from "./agency-tools.ts";
 import { Api, apiError } from "./api.ts";
 import { type Connect, connectInfo, dnsFields, withHosts } from "./dns-help.ts";
 import { type Ctx, currentProject, defaultPlan, listProjects, overview, pickEnvironment, pickService, signedIn } from "./context.ts";
-import { fileLink, listBuckets, pickBucket, readFolder } from "./commands/buckets.ts";
+import { fileLink, listBuckets, pickBucket, readFolder, typeOf } from "./commands/buckets.ts";
 import { sinceToIso } from "./commands/logs.ts";
 import { eventGroup, listTransfers, orgId, pickChannel, readNotifications, type Members } from "./commands/manage.ts";
 import { ComposeError, composeToFigala } from "./compose.ts";
@@ -289,11 +289,11 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
     restore_database: h(async (ctx, a) => {
       const { api, db } = await database(ctx, a);
       const r = (await api.request<A>("POST", `/v1/databases/${db.id}/restore`, { body: a.backup_id ? { backup_id: a.backup_id } : a.target_time ? { target_time: new Date(a.target_time).toISOString() } : {} })).data;
-      return { ...r, next_step: "The database keeps running. When the restore is ready, the user swaps it in the panel or with the CLI (figala db swap <id>)." };
+      return { ...r, next_step: "The database keeps running. When the restore is ready, look at the copy with query_database and restore_id, then the user swaps it in the panel or with the CLI (figala db swap <id>)." };
     }),
     query_database: h(async (ctx, a) => {
       const { api, db } = await database(ctx, a);
-      const r = (await api.request<A>("POST", `/v1/databases/${db.id}/query`, { body: { sql: a.sql, mode: "read", limit: a.limit ?? 50, ...(a.params?.length ? { params: a.params } : {}) } })).data;
+      const r = (await api.request<A>("POST", `/v1/databases/${db.id}/query`, { body: { sql: a.sql, mode: "read", limit: a.limit ?? 50, ...(a.params?.length ? { params: a.params } : {}), ...(a.restore_id ? { restore_id: a.restore_id } : {}) } })).data;
       return { columns: (r.columns ?? []).map((c: A) => c.name), rows: r.rows, row_count: r.row_count, truncated: r.truncated, command: r.command };
     }),
     add_bucket: h(async (ctx, a) => {
@@ -331,7 +331,7 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
           const { api, project } = await proj(), b = pickBucket(await listBuckets(api, project.id), a.bucket, project.slug);
           if (a.action === "files") return { bucket: b.name, ...(await readFolder(api, b.id, a.folder, a.cursor)) };
           const key = need("key").replace(/^\/+/, ""), l = await fileLink(api, b.id, key, !!a.upload);
-          return { bucket: b.name, key, ...l, next_step: a.upload ? "PUT the file's bytes to url before expires_at." : "Anyone with the address can download the file until expires_at." };
+          return { bucket: b.name, key, ...l, next_step: a.upload ? `PUT the file's bytes to url before expires_at, with the header content-type: ${typeOf(key)} (a public file is served with the type the upload said).` : "Anyone with the address can download the file until expires_at." };
         }
         case "notifications": return { ...(await org()).n };
         case "set_notification": {

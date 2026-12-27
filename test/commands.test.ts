@@ -282,6 +282,18 @@ describe("db", () => {
     expect(api.of("DELETE", "/v1/databases/db_1")[0]!.query.get("confirm")).toBe("db");
   });
 
+  it("query --restore looks at the copy of a ready restore, read-only; cancel drops the copy", async () => {
+    const api = project({ ...routes(), "DELETE /v1/restores/rst_1": () => json({ data: { id: "rst_1", status: "cancelled" } }) });
+    const r = await run(["db", "query", "db", "select count(*) from users", "--restore", "rst_1"], api);
+    expect(r.code).toBe(0);
+    expect(api.of("POST", "/v1/databases/db_1/query")[0]!.body).toEqual({ sql: "select count(*) from users", restore_id: "rst_1", mode: "read" });
+    expect((await run(["db", "query", "delete from users", "--restore", "rst_1", "--write", "--yes"], api)).code).toBe(2);
+    expect(api.of("POST", "/v1/databases/db_1/query")).toHaveLength(1);
+    const c = await run(["db", "cancel", "rst_1"], api);
+    expect(c.out).toMatchObject({ id: "rst_1", status: "cancelled" });
+    expect((await run(["db", "cancel"], api)).code).toBe(2);
+  });
+
   it("ca writes the PEM; with two databases a name is required", async () => {
     const api = project(routes());
     const c = await run(["db", "ca"], api);

@@ -229,8 +229,8 @@ const COMMANDS: Record<string, Command> = {
     run: (ctx, v, a) => domains(ctx, a[0], a.slice(1), { ...target(v), apexMode: str(v["apex-mode"]), migration: !!v.migration, yes: !!v.yes }),
   },
   db: {
-    summary: "Databases: create, status, query, connect and shell through a tunnel, backups, restore and swap, CA, pooler, public access, delete",
-    usage: "figala db [list | create | status [name] | query [name] \"<sql>\" | connect [name] [--port n] | shell [name] [-- client args] | backups | restore [--to <time>] | restores | swap <id> | ca | pool on|off | public on|off | delete <name>]",
+    summary: "Databases: create, status, query, connect and shell through a tunnel, backups, restore, swap or cancel, CA, pooler, public access, delete",
+    usage: "figala db [list | create | status [name] | query [name] \"<sql>\" | connect [name] [--port n] | shell [name] [-- client args] | backups | restore [--to <time>] | restores | swap <id> | cancel <id> | ca | pool on|off | public on|off | delete <name>]",
     options: {
       ...TARGET, ...WAIT,
       env: { type: "string", desc: "environment name (default production)" },
@@ -241,6 +241,7 @@ const COMMANDS: Record<string, Command> = {
       param: { type: "string", multiple: true, desc: "query: the value of $1, $2, … (repeatable)" },
       limit: { type: "string", desc: "query: at most this many rows" },
       write: { type: "boolean", desc: "query: a writing statement (admin; asks first)" },
+      restore: { type: "string", desc: "query: run it on the copy of a ready restore, before the swap" },
       to: { type: "string", desc: "restore: the point in time (RFC 3339; Pro and up)" },
       backup: { type: "string", desc: "restore: the id of a base backup (figala db backups); on the free plan this or the latest state" },
       out: { type: "string", desc: "ca: the file (default <name>-ca.pem)" },
@@ -249,7 +250,7 @@ const COMMANDS: Record<string, Command> = {
       "show-password": { type: "boolean", desc: "connect: print the password (always for a person at a terminal)" },
     },
     run: (ctx, v, a, tail) => db(ctx, a[0], a.slice(1), { ...target(v), ...wait(v), env: str(v.env), name: str(v.name), engine: str(v.engine), version: str(v.version),
-      extension: list(v.extension), param: list(v.param), limit: opt(v.limit, "limit"), write: !!v.write, to: str(v.to), backup: str(v.backup), out: str(v.out), allow: list(v.allow), yes: !!v.yes,
+      extension: list(v.extension), param: list(v.param), limit: opt(v.limit, "limit"), write: !!v.write, restore: str(v.restore), to: str(v.to), backup: str(v.backup), out: str(v.out), allow: list(v.allow), yes: !!v.yes,
       port: opt(v.port, "port"), showPassword: !!v["show-password"] }, tail),
   },
   git: {

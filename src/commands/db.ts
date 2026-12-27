@@ -4,11 +4,13 @@
 //   figala db [list]
 //   figala db create [--name db] [--engine postgres|mariadb|valkey] [--version n] [--extension x …] [--no-wait]
 //   figala db status [name]
-//   figala db query [name] "<sql>" [--param v …] [--limit n] [--write]   read-only by default; --write asks first (admin)
+//   figala db query [name] "<sql>" [--param v …] [--limit n] [--write | --restore <id>]   read-only by default; --write asks
+//                                                      first (admin); --restore looks at the copy of a ready restore
 //   figala db backups [name]
 //   figala db restore [name] [--to <RFC 3339 time> | --backup <id>]   a new cluster from the backup; the old one lives until the swap
 //   figala db restores [name]
 //   figala db swap <restore id>                        the restored cluster becomes the database; asks first
+//   figala db cancel <restore id>                      drops the restored copy; the database in use does not change
 //   figala db ca [name] [--out file]                   the cluster's CA for verify-full
 //   figala db pool on|off [name]
 //   figala db public on|off [name] [--allow <cidr> …]
@@ -26,7 +28,7 @@ import { CliError, EXIT, table, UsageError } from "../output.ts";
 import { listen } from "../tunnel.ts";
 
 export interface DbFlags { project?: string | undefined; service?: string | undefined; env?: string | undefined; name?: string | undefined; engine?: string | undefined;
-  version?: string | undefined; extension: string[]; param: string[]; limit?: number | undefined; write: boolean; to?: string | undefined; backup?: string | undefined; out?: string | undefined;
+  version?: string | undefined; extension: string[]; param: string[]; limit?: number | undefined; write: boolean; restore?: string | undefined; to?: string | undefined; backup?: string | undefined; out?: string | undefined;
   allow: string[]; wait: boolean; timeoutSec: number; yes: boolean; port?: number | undefined; showPassword?: boolean }
 type Db = { id: string; name: string; engine: string; version: number; status: string; status_reason: string | null; storage_gb: number; reference: string;
   internal_host: string; port: number; backup: Record<string, unknown> | null; pool: { enabled: boolean } | null; public_access: { enabled: boolean; host: string | null } | null };
@@ -156,11 +158,12 @@ export async function db(ctx: Ctx, sub: string | undefined, args: string[], flag
     case "query": {
       const [a, b] = args;
       const sql = b ?? a;
-      if (!sql) throw new UsageError('usage: figala db query [name] "<sql>" [--param v …] [--write]');
+      if (!sql) throw new UsageError('usage: figala db query [name] "<sql>" [--param v …] [--write | --restore <id>]');
+      if (flags.write && flags.restore) throw new UsageError("a restored copy is read-only until the swap: leave out --write");
       const { api, db: d } = await pick(ctx, flags, b ? a : undefined);
       if (flags.write) await confirm(ctx, { yes: flags.yes, action: `run a writing statement on ${d.name}`, name: d.name });
       const r = (await api.request<any>("POST", `/v1/databases/${d.id}/query`, { body: { sql, ...(flags.param.length ? { params: flags.param } : {}),
-        ...(flags.limit ? { limit: flags.limit } : {}), mode: flags.write ? "write" : "read" } })).data;
+        ...(flags.limit ? { limit: flags.limit } : {}), ...(flags.restore ? { restore_id: flags.restore } : {}), mode: flags.write ? "write" : "read" } })).data;
       const cols = (r.columns ?? []).map((c: { name: string }) => c.name) as string[];
       const rows = (r.rows ?? []).map((row: unknown[]) => Object.fromEntries(cols.map((c, i) => [c, row[i]])));
       ctx.out.result(r, `${cols.length ? table(rows, cols) : ""}${cols.length ? "\n" : ""}${r.command}${r.row_count !== null ? ` ${r.row_count}` : ""}${r.truncated ? " (truncated)" : ""}, ${r.duration_ms} ms`);
@@ -177,7 +180,7 @@ export async function db(ctx: Ctx, sub: string | undefined, args: string[], flag
       if (flags.to && Number.isNaN(Date.parse(flags.to))) throw new UsageError("--to takes an RFC 3339 time, for example 2026-11-11T09:30:00Z");
       if (flags.to && flags.backup) throw new UsageError("give either --to or --backup");
       const r = (await api.request<any>("POST", `/v1/databases/${d.id}/restore`, { body: flags.backup ? { backup_id: flags.backup } : flags.to ? { target_time: new Date(flags.to).toISOString() } : {} })).data;
-      ctx.out.result({ ...r, next_step: `When it is ready (figala db restores ${d.name}), check the data and swap: figala db swap ${r.id}.` },
+      ctx.out.result({ ...r, next_step: `When it is ready (figala db restores ${d.name}), look at the copy (figala db query ${d.name} "select …" --restore ${r.id}), then swap: figala db swap ${r.id}.` },
         `Restoring ${d.name}${flags.backup ? ` to backup ${flags.backup}` : flags.to ? ` to ${flags.to}` : ""} into a new cluster (${r.id}); the database keeps running until the swap.`);
       return EXIT.ok;
     }
@@ -192,9 +195,17 @@ export async function db(ctx: Ctx, sub: string | undefined, args: string[], flag
       if (!id) throw new UsageError("usage: figala db swap <restore id>");
       const api = await signedIn(ctx);
       const r0 = (await api.request<any>("GET", `/v1/restores/${id}`)).data;
-      await confirm(ctx, { yes: flags.yes, action: "swap the restored cluster in (the current one is deleted; its backup is kept)", name: id });
+      await confirm(ctx, { yes: flags.yes, action: "swap the restored cluster in (the current one is deleted; its backup stays restorable within the plan's window)", name: id });
       const r = (await api.request<any>("POST", `/v1/restores/${id}/swap`)).data;
       ctx.out.result(r, `Swapping restore ${id} (from ${r0.status}); the address and DATABASE_URL stay the same.`);
+      return EXIT.ok;
+    }
+    case "cancel": {
+      const id = args[0];
+      if (!id) throw new UsageError("usage: figala db cancel <restore id>");
+      const api = await signedIn(ctx);
+      const r = (await api.request<any>("DELETE", `/v1/restores/${id}`)).data;
+      ctx.out.result(r, `The restored copy ${id} is dropped; the database in use did not change.`);
       return EXIT.ok;
     }
     case "ca": {
@@ -225,6 +236,6 @@ export async function db(ctx: Ctx, sub: string | undefined, args: string[], flag
       ctx.out.result({ deleted: d.name, id: d.id }, `Database ${d.name} deleted.`);
       return EXIT.ok;
     }
-    default: throw new UsageError("usage: figala db [list | create | status | query | connect | shell | backups | restore | restores | swap | ca | pool | public | delete]");
+    default: throw new UsageError("usage: figala db [list | create | status | query | connect | shell | backups | restore | restores | swap | cancel | ca | pool | public | delete]");
   }
 }
