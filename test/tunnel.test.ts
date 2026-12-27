@@ -32,7 +32,7 @@ beforeEach(() => { f = folders(); writeFileSync(join(f.dir, "figala.toml"), 'pro
 const cred = { user: "app_user", password: "pw-Secret_123", database: "app", internal_url: "x" };
 const project = (extra: Record<string, Handler> = {}) => fakeApi({
   "GET /v1/projects": () => json({ data: [{ id: "prj_9", slug: "my-app", name: "my-app", plan: "pro", url: "u", status: "active" }], next_cursor: null }),
-  "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "u", environments: [{ id: "env_9", name: "production", kind: "production" }],
+  "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "u", environments: [{ id: "env_9", name: "prod", kind: "production" }],
     services: [{ id: "svc_9", name: "web", type: "web", primary: true, urls: [], environment_id: "env_9", live_deployment_id: "dep_1", last_deployment: null }] } }),
   "GET /v1/environments/env_9/databases": () => json({ data: [{ id: "db_1", name: "db", engine: "postgres", status: "ready", internal_host: "pg-db-rw", port: 5432,
     pool: { enabled: true, host: "pg-db-pool", mode: "transaction" } }] }),

@@ -230,9 +230,9 @@ describe("deploy signed in", () => {
     expect(api.of("POST", "/v1/services/svc_9/uploads")).toHaveLength(0);
   });
 
-  it("in a Studio organization the new project runs from the shared pool (the API refuses free there)", async () => {
+  it("in a Business organization the new project runs from the shared pool (the API refuses free there)", async () => {
     const api = fakeApi({ ...signedRoutes("live"),
-      "GET /v1/me": () => json({ data: { user: null, organization: { id: "org_1", slug: "studio", plan_kind: "studio" }, organizations: [], auth: { type: "api_token", scopes: ["admin"] } } }) });
+      "GET /v1/me": () => json({ data: { user: null, organization: { id: "org_1", slug: "atelier", plan_kind: "business" }, organizations: [], auth: { type: "api_token", scopes: ["admin"] } } }) });
     const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
     expect(r.code).toBe(0);
     expect(api.of("POST", "/v1/projects")[0]!.body).toMatchObject({ plan: "pool" });
@@ -259,6 +259,19 @@ describe("deploy signed in", () => {
     expect(api.of("POST", "/v1/projects").at(-1)!.org).toBe("org_1");
   });
 
+  it("--org takes a slug too: it is looked up among the user's organizations, an unknown one exits with 2 before any write", async () => {
+    const api = fakeApi({ ...signedRoutes("live"), "GET /v1/me": () => json({ data: { organizations: [{ id: "01ORGA", slug: "nora" }], client_organizations: [{ id: "01ORGB", slug: "anna-bakery" }] } }),
+      "GET /v1/projects": () => json({ data: [], next_cursor: null }) });
+    const token = { FIGALA_TOKEN: "eyJhbGciOi.jwt.token" };
+    expect((await run(["projects", "--json", "--org", "nora"], api, token)).code).toBe(0);
+    expect(api.of("GET", "/v1/projects").at(-1)!.org).toBe("01ORGA");
+    await run(["projects", "--json", "--org", "anna-bakery"], api, token);
+    expect(api.of("GET", "/v1/projects").at(-1)!.org).toBe("01ORGB");
+    const r = await run(["projects", "--json", "--org", "nobody"], api, token);
+    expect(r.code).toBe(2);
+    expect(r.out.error).toMatchObject({ code: "org.not_found" });
+  });
+
   it("without a payment method: exit 1, the checkout link in the JSON and, for people, on stderr", async () => {
     const pay = { error: { code: "billing.payment_required", message: "The organization has no subscription yet.", next_step: "The user adds a payment method: give them the checkout_url, then retry.",
       checkout_url: "https://figala.dev/szamlazas?org=org_1" } };
@@ -277,6 +290,13 @@ describe("deploy signed in", () => {
     const r = await run(["whoami", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
     expect(r.code).toBe(3);
     expect(r.out.error).toMatchObject({ code: "auth.invalid_token", next_step: expect.stringMatching(/figala login/) });
+  });
+
+  it("orgs with an API token: the token has no role in the organization, the list still prints", async () => {
+    const api = fakeApi({ "GET /v1/me": () => json({ data: { user: null, organization: { id: "org_1", slug: "acme", name: "Acme", role: null }, organizations: [{ id: "org_1", slug: "acme", name: "Acme", role: null }] } }) });
+    const r = await run(["orgs"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toMatch(/acme\s+token\s+Acme/);
   });
 });
 

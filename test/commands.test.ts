@@ -15,7 +15,7 @@ const runText = (args: string[], api: ReturnType<typeof fakeApi>) => runIn(f, ar
 const project = (extra: Record<string, Handler> = {}) => fakeApi({
   "GET /v1/projects": () => json({ data: [{ id: "prj_9", slug: "my-app", name: "my-app", plan: "pro", url: "https://my-app.figala.app", status: "active" }], next_cursor: null }),
   "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app",
-    environments: [{ id: "env_9", name: "production", kind: "production" }, { id: "env_12", name: "pr-12", kind: "preview" }],
+    environments: [{ id: "env_9", name: "prod", kind: "production" }, { id: "env_12", name: "pr-12", kind: "preview" }],
     services: [{ id: "svc_9", name: "web", type: "web", primary: true, urls: ["https://my-app.figala.app"], environment_id: "env_9", live_deployment_id: "dep_2",
       last_deployment: { id: "dep_2", status: "live", failure: null } }] } }),
   ...extra,
@@ -182,6 +182,42 @@ describe("domains", () => {
   });
 });
 
+describe("where the DNS records go (D118)", () => {
+  const recs = [{ type: "TXT", name: "_figala.www.example.com", host: "_figala.www", value: "figala-verify=abc", purpose: "ownership", phase: 1 }, { type: "CNAME", name: "www.example.com", host: "www", value: "x7.cname.figala.app", purpose: "routing", phase: 1 }];
+  const dom = { id: "dom_1", hostname: "www.example.com", service_id: "svc_9", status: "pending_dns", reason_text: null, warnings: [], ssl_status: null, records: recs };
+  const url = "https://dash.cloudflare.com/domainconnect/v2/domainTemplates/providers/figala.dev/services/app-domain/apply?domain=example.com&sig=x";
+  const cf = { id: "cloudflare", name: "Cloudflare", dns_url: "https://dash.cloudflare.com/?to=/:account/:zone/dns/records", notes: ["dns_only"] };
+  const routes = (connect: Handler): Record<string, Handler> => ({
+    "POST /v1/services/svc_9/domains": () => json({ data: dom }, 201), "GET /v1/domains/dom_1/connect": connect,
+    "POST /v1/projects/prj_9/mail/domains": () => json({ data: { id: "md_1", name: "example.com", state: "pending_dns", state_reason: "mail.dns_missing", records: [{ type: "CNAME", name: "fgl.example.com", value: "mail.figala.app" }] } }, 201),
+    "GET /v1/projects/prj_9/mail/domains/example.com/connect": connect,
+  });
+
+  it("one click where the provider supports it: the link comes first, for the app domain and for the sending domain", async () => {
+    const api = project(routes(() => json({ data: { zone: "example.com", provider: cf, one_click: { url, provider: "Cloudflare" }, one_click_reason: null } })));
+    const r = await run(["domains", "add", "www.example.com"], api);
+    expect(r.out).toMatchObject({ dns_provider: "Cloudflare", dns_url: cf.dns_url, one_click_url: url });
+    expect(r.out.next_step).toContain(`Open this link, sign in at Cloudflare and approve the records there: ${url}`);
+    const m = await run(["mail", "domains", "add", "example.com"], api);
+    expect(m.out).toMatchObject({ one_click_url: url, next_step: expect.stringContaining("sign in at Cloudflare") });
+  });
+  it("by hand otherwise: the provider's DNS page, the relative names and the provider's quirks", async () => {
+    const api = project(routes(() => json({ data: { zone: "example.com", provider: { id: "hetzner", name: "Hetzner", dns_url: "https://console.hetzner.com/", notes: ["trailing_dot", "blank_root"] }, one_click: null, one_click_reason: "provider" } })));
+    const t = await runText(["domains", "add", "www.example.com"], api);
+    expect(t.stdout).toMatch(/_figala\.www\s+figala-verify=abc/);
+    expect(t.stdout).toContain("https://console.hetzner.com/");
+    expect(t.stdout).toContain("Write a dot at the end of the CNAME target");
+    expect(t.stdout).not.toContain("leave the name field empty");
+    expect((await run(["domains", "add", "www.example.com"], api)).out).not.toHaveProperty("one_click_url");
+  });
+  it("an older API without the endpoint: the records are there, nothing fails", async () => {
+    const r = await run(["domains", "add", "www.example.com"], project(routes(() => json({ error: { code: "not_found", message: "Not found" } }, 404))));
+    expect(r.code).toBe(0);
+    expect(r.out.records).toHaveLength(2);
+    expect(r.out).not.toHaveProperty("dns_provider");
+  });
+});
+
 describe("db", () => {
   let status = "creating";
   const one = (s: string) => ({ id: "db_1", name: "db", engine: "postgres", version: 18, status: s, status_reason: null, storage_gb: 1, reference: "${{db.DATABASE_URL}}",
@@ -215,7 +251,7 @@ describe("db", () => {
     status = "creating";
     const noService = (extra: Record<string, Handler>) => fakeApi({ ...routes([]),
       "GET /v1/projects": () => json({ data: [{ id: "prj_9", slug: "my-app", name: "my-app", plan: "pro", url: "https://my-app.figala.app", status: "active" }], next_cursor: null }),
-      "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app", environments: [{ id: "env_9", name: "production", kind: "production" }], services: [] } }),
+      "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app", environments: [{ id: "env_9", name: "prod", kind: "production" }], services: [] } }),
       ...extra });
     const api = noService({ "PUT /v1/environments/env_9/variables": () => json({ data: [], requires: "none" }) });
     const r = await run(["db", "create"], api);
@@ -286,7 +322,7 @@ describe("git, templates, previews, export, mail", () => {
 
   it("previews: by PR number; the password only from stdin", async () => {
     const api = project({
-      "GET /v1/projects/prj_9/environments": () => json({ data: [{ id: "env_9", name: "production", kind: "production" },
+      "GET /v1/projects/prj_9/environments": () => json({ data: [{ id: "env_9", name: "prod", kind: "production" },
         { id: "env_12", name: "pr-12", kind: "preview", preview: { pr_number: 12, status: "awaiting_approval", from_fork: true, title: "Fix", sleeping: false, protection: "none" } }] }),
       // A valódi API tokennel nem hagy jóvá: a jóváhagyó lap címét adja (8. lépés, 11-13; a régi teszt 202-t színlelt).
       "POST /v1/environments/env_12/approve": () => json({ error: { code: "preview.needs_person", message: "A fork's code runs only after a person approves it in the browser.",
@@ -311,8 +347,11 @@ describe("git, templates, previews, export, mail", () => {
     const off = await run(["protection", "off"], api);
     expect(off.code).toBe(0);
     expect(api.calls.at(-1)).toMatchObject({ method: "PATCH", path: "/v1/environments/env_9/protection", body: { protection: "none" } });
-    expect(off.out).toMatchObject({ environment: "production", protection: "none" });
+    expect(off.out).toMatchObject({ environment: "prod", protection: "none" });
     expect((await run(["protection", "on", "--env", "pr-12"], api)).out).toMatchObject({ environment: "pr-12", protection: "figala_login" });
+    // The API calls it "prod"; "production" works too (the tool descriptions say that).
+    expect((await run(["protection", "off", "--env", "production"], api)).out).toMatchObject({ environment: "prod", protection: "none" });
+    expect((await run(["protection", "off", "--env", "staging"], api)).out.error).toMatchObject({ code: "environment.not_found" });
     expect((await run(["protection", "status"], api)).out.environments).toHaveLength(2);
     expect((await run(["protection", "nyitva"], api)).code).toBe(2);
   });
@@ -358,14 +397,14 @@ describe("git, templates, previews, export, mail", () => {
       "DELETE /v1/services/svc_9": () => json({ data: { id: "svc_9", name: "web", deleted_at: "2026-11-13T10:00:00Z", volume_deleted_after: "2026-11-20T10:00:00Z" } }, 202),
     });
     const l = await run(["services"], api);
-    expect(l.out.services).toEqual([{ name: "web", environment: "production", type: "web", status: "live", url: "https://my-app.figala.app", id: "svc_9" }]);
+    expect(l.out.services).toEqual([{ name: "web", environment: "prod", type: "web", status: "live", url: "https://my-app.figala.app", id: "svc_9" }]);
     const k = await run(["services", "delete", "web"], api);
     expect(k.code).toBe(2);
     expect(k.out.error).toMatchObject({ code: "confirmation_required" });
     expect(api.of("DELETE", "/v1/services/svc_9")).toHaveLength(0);
     expect((await run(["services", "delete", "web", "--env", "pr-12", "--yes"], api)).out.error).toMatchObject({ code: "service.not_found" });
     const d = await run(["services", "delete", "web", "--yes"], api);
-    expect(d.out).toMatchObject({ deleted: "web", id: "svc_9", environment: "production", volume_deleted_after: "2026-11-20T10:00:00Z" });
+    expect(d.out).toMatchObject({ deleted: "web", id: "svc_9", environment: "prod", volume_deleted_after: "2026-11-20T10:00:00Z" });
     expect(api.of("DELETE", "/v1/services/svc_9")[0]!.query.get("confirm")).toBe("web");
     const dom = project({ "DELETE /v1/services/svc_9": () => json({ error: { code: "service.has_domains", message: "The service still has the domain www.example.com: remove its domains first",
       next_step: "Remove the service's custom domains first (`figala domains remove <hostname>`, or DELETE /v1/domains/{id}), then retry.", retryable: false } }, 409) });

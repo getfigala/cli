@@ -3,9 +3,13 @@
 // in-process API. The handlers reach the outside only through the context (`Ctx`): the remote one has no folder, link,
 // sandbox or keychain, and its API never leaves the panel process.
 import { bovitmenyJegyzek, bovitmenyTelepites, WpHiba, wpEllenoriz, wpParancs, type Handler } from "@figala/mcp";
+import { type ReadFile, agencyHandlers } from "./agency-tools.ts";
 import { Api, apiError } from "./api.ts";
+import { type Connect, connectInfo, dnsFields, withHosts } from "./dns-help.ts";
 import { type Ctx, currentProject, defaultPlan, listProjects, overview, pickEnvironment, pickService, signedIn } from "./context.ts";
+import { fileLink, listBuckets, pickBucket, readFolder } from "./commands/buckets.ts";
 import { sinceToIso } from "./commands/logs.ts";
+import { eventGroup, listTransfers, orgId, pickChannel, readNotifications, type Members } from "./commands/manage.ts";
 import { ComposeError, composeToFigala } from "./compose.ts";
 import { suggestProjectName } from "./detect.ts";
 import { CliError, EXIT } from "./output.ts";
@@ -90,6 +94,8 @@ export interface ToolSide {
   deployFolder?: (ctx: Ctx, a: A) => Promise<A>;
   /** Local: the figala.toml of a folder when no config text is given. */
   readConfig?: (ctx: Ctx, a: A) => string;
+  /** Local: a file of the working folder (a PDF for a document). */
+  readFile?: ReadFile;
 }
 
 /** Next steps that name tools instead of CLI commands (an agent on MCP calls tools). */
@@ -118,6 +124,7 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
     }
   };
   return {
+    ...agencyHandlers(h, { readFile: o.readFile }),
     whoami: h(async (ctx) => {
       const api = await ctx.api();
       if (api.auth.kind === "none") {
@@ -126,7 +133,8 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
       }
       const me = (await api.request<A>("GET", "/v1/me")).data;
       return { signed_in: true, user: me.user ? { email: me.user.email, name: me.user.name } : null, organization: me.organization,
-        organizations: (me.organizations ?? []).map((o: A) => ({ id: o.id, slug: o.slug, role: o.role })), auth: { type: me.auth?.type, scopes: me.auth?.scopes } };
+        organizations: (me.organizations ?? []).map((o: A) => ({ id: o.id, slug: o.slug, role: o.role, ...(o.agency ? { agency: true } : {}) })), auth: { type: me.auth?.type, scopes: me.auth?.scopes },
+        ...(me.client_organizations?.length ? { client_organizations: me.client_organizations.map((o: A) => ({ id: o.id, slug: o.slug, client: o.client?.name ?? o.name, via_agency: o.via_agency?.slug })) } : {}) };
     }),
     list_projects: h(async (ctx) => ({ projects: await listProjects(await signedIn(ctx)) })),
     project_status: h(async (ctx, a) => {
@@ -227,7 +235,7 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
     explain_failure: h(async (ctx, a) => (await (await anyApi(ctx)).request<A>("GET", `/v1/deployments/${encodeURIComponent(a.deployment_id)}/explanation`)).data),
     add_service: h(async (ctx, a) => {
       const { api, o } = await target(ctx, a);
-      const s = (await api.request<A>("POST", `/v1/projects/${o.id}/services`, { body: { name: a.name, type: a.type ?? "web", ...(a.environment ? { environment: a.environment } : {}),
+      const s = (await api.request<A>("POST", `/v1/projects/${o.id}/services`, { body: { name: a.name, type: a.type ?? "web", ...(a.environment ? { environment: pickEnvironment(o, a.environment).name } : {}),
         ...(a.port ? { port: a.port } : {}) } })).data;
       if (a.start_command || a.cron_schedule) {
         await api.request("PATCH", `/v1/services/${s.id}`, { body: { ...(a.start_command ? { start_cmd: a.start_command } : {}), ...(a.cron_schedule ? { cron_schedule: a.cron_schedule } : {}) } });
@@ -295,6 +303,59 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
         variables: ["S3_ENDPOINT", "S3_REGION", "S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", ...(a.public ? ["S3_PUBLIC_URL"] : [])],
         next_step: "Ready within a minute; the production environment gets these variables (redeploy the app)." };
     }),
+    // Everything the panel's settings pages do and no other tool does: one tool, so that the list stays within Cursor's 40.
+    manage_project: h(async (ctx, a) => {
+      const need = (k: string): string => { if (typeof a[k] === "string" && a[k]) return a[k]; throw new CliError(`${a.action} needs ${k}`, EXIT.usage, { code: "request.invalid", next_step: `Call again with ${k}.` }); };
+      const org = async () => { const api = await signedIn(ctx); return { api, ...(await readNotifications(api)) }; };
+      const proj = async () => currentProject(ctx, await signedIn(ctx), a.project);
+      switch (a.action) {
+        case "read_config": { const { api, project } = await proj(); return { project: project.slug, ...(await api.request<A>("GET", `/v1/projects/${project.id}/config`)).data }; }
+        case "apply_config": {
+          const toml = need("toml"), { api, project } = await proj();
+          const r = (await api.request<A>("PUT", `/v1/projects/${project.id}/config`, { raw: new TextEncoder().encode(toml), contentType: "application/toml", query: a.dry_run ? { dry_run: "true" } : {} })).data;
+          return { project: project.slug, dry_run: !!a.dry_run, ...r, ...(a.dry_run ? { next_step: "Nothing was changed; call again without dry_run to apply it." } : r.requires === "none" || !r.requires ? {} : { next_step: "Call deploy so that the app starts with the new settings." }) };
+        }
+        case "pause": { const { api, project } = await proj(); return { project: project.slug, ...(await api.request<A>("POST", `/v1/projects/${project.id}/pause`)).data, next_step: "resume brings it back; without that it is deleted on deletion_date, after two emails." }; }
+        case "resume": { const { api, project } = await proj(); return { project: project.slug, ...(await api.request<A>("POST", `/v1/projects/${project.id}/resume`)).data }; }
+        case "rename": {
+          const address = need("address").trim().toLowerCase().replace(/\.figala\.app$/, ""), { api, project } = await proj();
+          return { project: project.slug, ...(await api.request<A>("PATCH", `/v1/projects/${project.id}`, { body: { address } })).data };
+        }
+        case "transfer": {
+          const to = need("to"), { api, project } = await proj();
+          return { transfer: (await api.request<A>("POST", `/v1/projects/${project.id}/transfer`, { body: { to, ...(a.note ? { note: a.note } : {}) } })).data, next_step: "The receiver has an email with the link (accept_url); cancel_transfer withdraws the offer." };
+        }
+        case "transfers": return { transfers: await listTransfers(await signedIn(ctx)) };
+        case "cancel_transfer": { const id = need("transfer_id"); await (await signedIn(ctx)).request("DELETE", `/v1/transfers/${encodeURIComponent(id)}`); return { canceled: id }; }
+        case "files": case "file_link": {
+          const { api, project } = await proj(), b = pickBucket(await listBuckets(api, project.id), a.bucket, project.slug);
+          if (a.action === "files") return { bucket: b.name, ...(await readFolder(api, b.id, a.folder, a.cursor)) };
+          const key = need("key").replace(/^\/+/, ""), l = await fileLink(api, b.id, key, !!a.upload);
+          return { bucket: b.name, key, ...l, next_step: a.upload ? "PUT the file's bytes to url before expires_at." : "Anyone with the address can download the file until expires_at." };
+        }
+        case "notifications": return { ...(await org()).n };
+        case "set_notification": {
+          if (typeof a.enabled !== "boolean") throw new CliError("set_notification needs enabled", EXIT.usage, { code: "request.invalid", next_step: "Call again with enabled true or false." });
+          const event = need("event"), key = need("channel"), { api, org: id, n } = await org();
+          const channel = pickChannel(n, key), events = eventGroup(n, event);
+          const r = (await api.request<A>("PATCH", `/v1/orgs/${id}/alert-rules`, { body: { events, channel, enabled: a.enabled } })).data;
+          return { events, channel, enabled: a.enabled, goes_to: r.rules?.[events[0]!] ?? [] };
+        }
+        case "connect_channel": {
+          const api = await signedIn(ctx);
+          const c = (await api.request<A>("POST", `/v1/orgs/${await orgId(api)}/notification-channels`, { body: { kind: "telegram", ...(a.group ? { group: true } : {}) } })).data;
+          return { channel: c, next_step: "Give connect_url to the user: they open it in Telegram within 30 minutes and press Start. For Slack or Discord: figala notifications connect slack --stdin, or the panel." };
+        }
+        case "test_channel": case "remove_channel": {
+          const { api, n } = await org(), id = pickChannel(n, need("channel"));
+          if (id === "email") throw new CliError("email is always on; it has no test and cannot be removed", EXIT.usage, { code: "notification.email_required" });
+          if (a.action === "test_channel") { await api.request("POST", `/v1/notification-channels/${id}/test`); return { tested: id, next_step: "The test message arrives within a minute." }; }
+          await api.request("DELETE", `/v1/notification-channels/${id}`); return { removed: id };
+        }
+        case "members": { const api = await signedIn(ctx); return { ...(await api.request<Members>("GET", `/v1/orgs/${await orgId(api)}/members`)).data, next_step: "Inviting, changing a role and removing are for a signed-in person: Settings, Members in the panel." }; }
+        default: throw new CliError(`no such action: ${a.action}`, EXIT.usage, { code: "request.invalid" });
+      }
+    }),
     run_job: h(async (ctx, a) => {
       let api: Api;
       let id = a.job_id as string | undefined;
@@ -307,7 +368,7 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
       const lines: string[] = [];
       let end: A | null = null;
       try {
-        for await (const ev of api.stream(`/v1/jobs/${id}/logs`, { query: { follow: true }, signal: AbortSignal.timeout((a.wait_seconds ?? 60) * 1000) })) {
+        for await (const ev of api.stream(`/v1/jobs/${id}/logs`, { query: { follow: true }, signal: AbortSignal.timeout(Math.min(a.wait_seconds ?? 45, 50) * 1000) })) {
           if (ev.event === "line") lines.push(JSON.parse(ev.data).t);
           else if (ev.event === "end") { end = JSON.parse(ev.data); break; }
         }
@@ -339,7 +400,7 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
       const lines: string[] = [];
       let end: A | null = null;
       try {
-        for await (const ev of api.stream(`/v1/jobs/${id}/logs`, { query: { follow: true }, signal: AbortSignal.timeout((a.wait_seconds ?? 60) * 1000) })) {
+        for await (const ev of api.stream(`/v1/jobs/${id}/logs`, { query: { follow: true }, signal: AbortSignal.timeout(Math.min(a.wait_seconds ?? 45, 50) * 1000) })) {
           if (ev.event === "line") lines.push(JSON.parse(ev.data).t);
           else if (ev.event === "end") { end = JSON.parse(ev.data); break; }
         }
@@ -362,8 +423,9 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
       }
       const { api, svc } = await svcTarget(ctx, a);
       const d = (await api.request<A>("POST", `/v1/services/${svc.id}/domains`, { body: { hostname: a.hostname, ...(a.apex_mode ? { apex_mode: a.apex_mode } : {}), ...(a.migration ? { migration: true } : {}) } })).data;
-      return { id: d.id, hostname: d.hostname, status: d.status, records: d.records, warnings: d.warnings,
-        next_step: "Give the user these records for their DNS provider; after they set them, call domain_status with check true." };
+      const c = await connectInfo(api, `/v1/domains/${d.id}`);
+      return { id: d.id, hostname: d.hostname, status: d.status, ...dnsFields(c, d.records), records: withHosts(d.records, c), warnings: d.warnings,
+        next_step: `${dnsForUser(c)} After that, call domain_status with check true.` };
     }),
     domain_status: h(async (ctx, a) => {
       const { api, o } = await target(ctx, a);
@@ -380,7 +442,8 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
         await api.request("POST", `/v1/domains/${found.id}/check`);
         for (let i = 0; i < 10 && d.last_checked_at === before && d.status !== "active"; i++) { await ctx.sleep(2000); d = await get(); }
       }
-      return { hostname: d.hostname, status: d.status, reason: d.reason_text, ssl_status: d.ssl_status, records: d.status === "active" ? [] : d.records, warnings: d.warnings,
+      const c = d.status === "pending_dns" || d.status === "failed" ? await connectInfo(api, `/v1/domains/${d.id}`) : null;
+      return { hostname: d.hostname, status: d.status, reason: d.reason_text, ssl_status: d.ssl_status, ...dnsFields(c, d.records), records: d.status === "active" ? [] : withHosts(d.records, c), warnings: d.warnings,
         last_checked_at: d.last_checked_at };
     }),
     connect_git: h(async (ctx, a) => {
@@ -445,8 +508,9 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
         domain = r.status === 409 ? (await api.request<A>("GET", `${base}/domains/${encodeURIComponent(a.domain)}`)).data : r.data;
       }
       const s = (await api.request<A>("GET", base)).data;
-      return { ...s, ...(domain ? { domain: { name: domain.name, state: domain.state, records: domain.records } } : {}), requires,
-        ...(domain && domain.state !== "active" ? { next_step: "Give the user the domain's records for their DNS; mail_dns_status shows progress." } : requires === "redeploy" ? { next_step: "Redeploy so the services get SMTP_URL." } : {}) };
+      const c = domain && domain.state !== "active" ? await connectInfo(api, `${base}/domains/${encodeURIComponent(domain.name)}`) : null;
+      return { ...s, ...(domain ? { domain: { name: domain.name, state: domain.state, ...dnsFields(c, withHosts(domain.records, c)), records: withHosts(domain.records, c) } } : {}), requires,
+        ...(domain && domain.state !== "active" ? { next_step: `${dnsForUser(c)} mail_dns_status shows progress.` } : requires === "redeploy" ? { next_step: "Redeploy so the services get SMTP_URL." } : {}) };
     }),
     create_smtp_credential: h(async (ctx, a) => {
       const { api, o, svc } = await svcTarget(ctx, a);
@@ -464,10 +528,18 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
     }),
     mail_dns_status: h(async (ctx, a) => {
       const { api, o } = await target(ctx, a);
-      return (await api.request<A>("GET", `/v1/projects/${o.id}/mail/domains/${encodeURIComponent(a.domain)}`)).data;
+      const ut = `/v1/projects/${o.id}/mail/domains/${encodeURIComponent(a.domain)}`;
+      const d = (await api.request<A>("GET", ut)).data;
+      if (d.state === "active") return d;
+      const c = await connectInfo(api, ut), records = withHosts(d.records ?? [], c);
+      return { ...d, records, ...dnsFields(c, records) };
     }),
   };
 }
+
+/** The sentence for the agent: what to hand to the user (a one-click link, the DNS page, or only the records). */
+const dnsForUser = (c: Connect | null) => (c?.one_click ? `Give the user one_click_url: signed in at ${c.one_click.provider} they approve the records with one click. If they prefer to set them by hand, give the records (host is the name to type) and dns_url.`
+  : c?.provider ? `Give the user the records (host is the name to type) and dns_url, their DNS page at ${c.provider.name}.` : "Give the user these records for their DNS provider.");
 
 async function scopePath(ctx: Ctx, a: A) {
   const { api, o, project } = await target(ctx, a);

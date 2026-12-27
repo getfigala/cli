@@ -53,7 +53,7 @@ export function makeCtx(o: CtxOptions): Ctx {
     async api() {
       if (cached) return cached;
       const auth: Auth = await resolveAuth({ env: o.env, store, orgFlag: o.orgFlag, linkOrg: link?.org_id, f });
-      cached = new Api({ base, auth, userAgent: ua, fetch: f });
+      cached = await byOrgId(new Api({ base, auth, userAgent: ua, fetch: f }));
       return cached;
     },
     sandboxApi() {
@@ -62,6 +62,17 @@ export function makeCtx(o: CtxOptions): Ctx {
     },
   };
 }
+
+/** `--org` and FIGALA_ORG take a slug too: the API addresses organizations by id, so a slug is looked up among the user's organizations (and an agency's clients). */
+async function byOrgId(api: Api): Promise<Api> {
+  const org = api.auth.kind === "oauth" ? api.auth.org : null;
+  if (!org || !/^[a-z0-9-]+$/.test(org)) return api;
+  const me = (await api.request<{ organizations?: OrgRef[]; client_organizations?: OrgRef[] }>("GET", "/v1/me", { noOrg: true })).data;
+  const found = [...(me?.organizations ?? []), ...(me?.client_organizations ?? [])].find((o) => o.slug === org || o.id === org);
+  if (!found) throw new CliError(`no organization ${org} among yours`, EXIT.usage, { code: "org.not_found", next_step: "List them with `figala orgs`." });
+  return found.id === org ? api : inOrg(api, found.id);
+}
+type OrgRef = { id: string; slug: string };
 
 async function readStdin(): Promise<string> {
   if (process.stdin.isTTY) throw new CliError("this reads the value from stdin: pipe it in (… | figala …) or redirect a file (< file)", EXIT.usage);
@@ -98,15 +109,17 @@ export function tomlProject(root: string): string | null {
   return typeof t?.project === "string" ? t.project : null;
 }
 
-export interface ProjectSummary { id: string; slug: string; name: string; plan: string; url: string; status: string }
+export interface ProjectSummary { id: string; slug: string; name: string; plan: string; url: string; status: string;
+  /** Agencies: the client's organization the project lives in, and the client it belongs to. */
+  organization?: { id: string; slug: string; name: string }; client?: { id: string; name: string } }
 
-/** All projects of the organization (following the cursor). */
+/** All projects of the organization (following the cursor); for an agency its connected clients' projects too. */
 export async function listProjects(api: Api): Promise<ProjectSummary[]> {
   const all: ProjectSummary[] = [];
   let cursor: string | undefined;
   for (let i = 0; i < 50; i++) {
-    const r = await api.request<ProjectSummary[]>("GET", "/v1/projects", { query: { limit: 100, cursor } });
-    all.push(...(r.data ?? []));
+    const r = await api.request<ProjectSummary[]>("GET", "/v1/projects", { query: { limit: 100, cursor, include: "clients" } });
+    all.push(...(r.data ?? []).map(({ organization, client, ...p }) => ({ ...p, ...(organization ? { organization } : {}), ...(client ? { client } : {}) })));
     cursor = r.body?.next_cursor ?? undefined;
     if (!cursor) break;
   }
@@ -125,15 +138,15 @@ export interface Overview { id: string; slug: string; url: string; status?: stri
 export const overview = async (api: Api, projectId: string) => (await api.request<Overview>("GET", `/v1/projects/${projectId}`)).data;
 
 /**
- * The plan of a new project when none is given: the shared pool in a Studio or Agency organization, else free. The API
+ * The plan of a new project when none is given: the shared pool in an organization on the Business plan, else free. The API
  * defaults to free in a per-project organization and refuses another plan in a pooled organization, so the client picks it.
  */
 export async function defaultPlan(api: Api): Promise<string> {
   const kind = (await api.request<any>("GET", "/v1/me").catch(() => null))?.data?.organization?.plan_kind;
-  return kind === "studio" || kind === "agency" ? "pool" : "free";
+  return kind === "business" ? "pool" : "free";
 }
 
-/** The same API in another organization (OAuth: the Figala-Org header). */
+/** The same API in another organization (the Figala-Org header: one of the user's, or a client's of an agency). */
 export const inOrg = (api: Api, org: string) => new Api({ base: api.base, auth: { ...api.auth, org }, userAgent: api.userAgent, fetch: api.fetch });
 
 /**
@@ -187,7 +200,9 @@ export async function serviceTarget(ctx: Ctx, flags: { project?: string | undefi
 
 /** The environment by name or id; default: the production environment. */
 export function pickEnvironment(o: Overview, name?: string) {
-  const e = name ? o.environments.find((x) => x.name === name || x.id === name) : o.environments.find((x) => x.kind === "production") ?? o.environments[0];
+  // The production environment is stored as "prod"; everybody (and our own descriptions) calls it "production".
+  const production = o.environments.find((x) => x.kind === "production");
+  const e = name ? o.environments.find((x) => x.name === name || x.id === name) ?? (name === "production" ? production : undefined) : production ?? o.environments[0];
   if (!e) throw new CliError(name ? `no environment ${name} in project ${o.slug}` : `project ${o.slug} has no environment`, EXIT.usage,
     { code: "environment.not_found", next_step: `Environments: ${o.environments.map((x) => x.name).join(", ") || "none"}.` });
   return e;

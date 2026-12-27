@@ -183,11 +183,11 @@ export async function whoami(ctx: Ctx) {
 export async function orgs(ctx: Ctx, sub: string | undefined, arg: string | undefined) {
   const api = await signedIn(ctx);
   const me = (await api.request<any>("GET", "/v1/me", { noOrg: true })).data;
-  const list = (me?.organizations ?? []) as Array<{ id: string; slug: string; name: string; role: string }>;
+  const list = (me?.organizations ?? []) as Array<{ id: string; slug: string; name: string; role: string | null }>;
   const current = readConfig(ctx.env).org ?? null;
   if (!sub) {
     ctx.out.result({ organizations: list.map((o) => ({ ...o, default: o.id === current })) },
-      list.map((o) => `${o.id === current ? "*" : " "} ${o.slug.padEnd(24)} ${o.role.padEnd(10)} ${o.name}`).join("\n") || "No organizations.");
+      list.map((o) => `${o.id === current ? "*" : " "} ${o.slug.padEnd(24)} ${(o.role ?? "token").padEnd(10)} ${o.name}`).join("\n") || "No organizations.");
     return EXIT.ok;
   }
   if (sub !== "use" || !arg) throw new UsageError("usage: figala orgs [use <slug|id>]");

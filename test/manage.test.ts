@@ -1,0 +1,149 @@
+// What the panel's settings pages do, from the CLI and from an agent: pause, transfer, config, notifications, members and
+// the files of a bucket; the same calls through the MCP tool manage_project.
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { type Ctx, makeCtx } from "../src/context.ts";
+import { toolHandlers } from "../src/mcp-tools.ts";
+import { makeOut } from "../src/output.ts";
+import { API, fakeApi, folders, type Handler, json, runIn } from "./helpers.ts";
+
+const TOKEN = { FIGALA_TOKEN: "fgl_test" };
+const overview = { id: "prj_9", slug: "my-app", name: "My app", plan: "free", url: "https://my-app.figala.app", environments: [{ id: "env_9", name: "prod", kind: "production" }],
+  services: [{ id: "svc_9", name: "web", type: "web", primary: true, environment_id: "env_9", urls: ["https://my-app.figala.app"], status: "live" }] };
+const channels = [{ id: "nch_1", kind: "slack", status: "active", label: "#deploys", last_status: 200, disabled_reason: null }];
+const nots = { channels, email: { recipients: 2 }, rows: [{ key: "hibas", group: "telepites", events: ["deployment.failed"], email_required: false }, { key: "el", group: "telepites", events: ["deployment.succeeded", "deployment.rolled_back"], email_required: false }],
+  rules: { "deployment.failed": ["email", "nch_1"], "deployment.succeeded": ["nch_1"], "deployment.rolled_back": ["nch_1"] } };
+const offer = { id: "trf_1", status: "pending", direction: "outgoing", project: { name: "My app", slug: "my-app" }, from: { id: "org_1", slug: "dev" }, to: null, to_email: "maja@client.example", expires_at: "2027-01-10T10:00:00.000Z", accept_url: "https://figala.dev/atadas?id=trf_1" };
+
+const api = (more: Record<string, Handler> = {}) => fakeApi({
+  "GET /v1/me": () => json({ data: { user: { email: "dev@example.com" }, organization: { id: "org_1", slug: "dev", plan_kind: "per_project" }, organizations: [{ id: "org_1", slug: "dev" }] } }),
+  "GET /v1/projects": () => json({ data: [{ id: "prj_9", slug: "my-app", name: "My app", plan: "free", status: "active", url: overview.url }] }),
+  "GET /v1/projects/prj_9": () => json({ data: overview }),
+  "POST /v1/projects/prj_9/pause": () => json({ data: { id: "prj_9", status: "paused", deletion_date: "2027-06-27" } }),
+  "POST /v1/projects/prj_9/resume": () => json({ data: { id: "prj_9", status: "active", awake: true } }),
+  "PATCH /v1/projects/prj_9": (c) => json({ data: { id: "prj_9", ...(c.body as object), url: "https://new.figala.app" } }),
+  "GET /v1/projects/prj_9/config": () => json({ data: { toml: "project = \"my-app\"\n", applied_at: null, source: null, error: null } }),
+  "PUT /v1/projects/prj_9/config": () => json({ data: { changes: ["web: port"], warnings: [], requires: "redeploy", deployments: [] } }),
+  "POST /v1/projects/prj_9/transfer": () => json({ data: { ...offer, notified: 1 } }, 201),
+  "GET /v1/orgs/org_1/transfers": () => json({ data: [offer] }),
+  "DELETE /v1/transfers/trf_1": () => new Response(null, { status: 204 }),
+  "GET /v1/orgs/org_1/notifications": () => json({ data: nots }),
+  "PATCH /v1/orgs/org_1/alert-rules": () => json({ data: { rules: { ...nots.rules, "deployment.succeeded": ["nch_1", "email"] } } }),
+  "POST /v1/orgs/org_1/notification-channels": (c) => json({ data: { id: "nch_2", kind: (c.body as { kind: string }).kind, status: "pending", label: null, ...((c.body as { kind: string }).kind === "telegram" ? { connect_url: "https://t.me/x?start=1" } : {}) } }, 201),
+  "POST /v1/notification-channels/nch_1/test": () => json({ data: { queued: true } }, 202),
+  "DELETE /v1/notification-channels/nch_1": () => new Response(null, { status: 204 }),
+  "GET /v1/orgs/org_1/members": () => json({ data: { members: [{ id: "m1", name: "Dev", email: "dev@example.com", role: "owner", two_factor: true, last_active_at: "2026-12-27T10:00:00Z" }], invitations: [{ email: "new@example.com", role: "developer", expires_at: "2026-12-29T10:00:00Z" }] } }),
+  "GET /v1/projects/prj_9/buckets": () => json({ data: [{ id: "bkt_1", name: "photos", public: true, public_url: "https://files.example", size_bytes: 3 * 1024 ** 2, status: "ready" }] }),
+  "GET /v1/buckets/bkt_1/objects": (c) => json({ data: { prefix: c.query.get("prefix") ?? "", folders: ["a/"], objects: [{ key: "logo.png", size: 2048, last_modified: "2026-12-27T10:00:00Z" }], next_cursor: null } }),
+  "POST /v1/buckets/bkt_1/objects/link": (c) => json({ data: { url: `https://store.test/${(c.body as { key: string }).key}`, method: (c.body as { upload?: boolean }).upload ? "PUT" : "GET", expires_at: "2026-12-27T10:15:00Z" } }, 201),
+  "GET /logo.png": () => new Response("PNG"), "PUT /img/logo.png": () => new Response(null, { status: 200 }), "GET /missing.png": () => new Response("no", { status: 404 }),
+  ...more,
+});
+const run = (args: string[], a: ReturnType<typeof api>, stdin?: string, f = folders()) => runIn(f, [...args, "--json"], a, TOKEN, stdin);
+
+describe("the settings of a project from the CLI", () => {
+  it("pause asks first, then says when the project would be deleted", async () => {
+    const a = api();
+    const k = await run(["pause", "--project", "my-app"], a);
+    expect([k.code, k.out.error.code]).toEqual([2, "confirmation_required"]);
+    expect(a.of("POST", "/v1/projects/prj_9/pause")).toHaveLength(0);
+    expect((await run(["pause", "--project", "my-app", "--yes"], a)).out).toMatchObject({ project: "my-app", status: "paused", deletion_date: "2027-06-27" });
+  });
+
+  it("transfer asks first, sends the note, lists and withdraws", async () => {
+    const a = api();
+    expect((await run(["transfer", "maja@client.example", "--project", "my-app"], a)).code).toBe(2);
+    expect(a.of("POST", "/v1/projects/prj_9/transfer")).toHaveLength(0);
+    const r = await run(["transfer", "maja@client.example", "--project", "my-app", "--note", "It is yours", "--yes"], a);
+    expect(r.out.transfer).toMatchObject({ id: "trf_1", accept_url: offer.accept_url });
+    expect(a.of("POST", "/v1/projects/prj_9/transfer")[0]!.body).toEqual({ to: "maja@client.example", note: "It is yours" });
+    expect((await run(["transfer", "list"], a)).out.transfers).toHaveLength(1);
+    expect((await run(["transfer", "cancel", "trf_1"], a)).out).toEqual({ canceled: "trf_1" });
+  });
+
+  it("config shows the toml, applies a file, and a dry run changes nothing", async () => {
+    const a = api(), f = folders();
+    expect((await run(["config", "--project", "my-app"], a)).out.toml).toContain("my-app");
+    expect((await run(["config", "apply", "--project", "my-app"], a, undefined, f)).out.error.code).toBe("config.file_missing");
+    writeFileSync(join(f.dir, "live.toml"), "project = \"my-app\"\n");
+    const d = await run(["config", "apply", "live.toml", "--dry-run", "--project", "my-app"], a, undefined, f);
+    expect(d.out).toMatchObject({ dry_run: true, changes: ["web: port"] });
+    expect(a.of("PUT", "/v1/projects/prj_9/config")[0]!.query.get("dry_run")).toBe("true");
+    const r = await run(["config", "apply", "live.toml", "--project", "my-app"], a, undefined, f);
+    expect(r.out.next_step).toContain("figala redeploy");
+    expect(a.of("PUT", "/v1/projects/prj_9/config")[1]!.raw!.toString()).toBe("project = \"my-app\"\n");
+  });
+
+  it("notifications: the list, a switch moves the whole row, the webhook address only from stdin", async () => {
+    const a = api();
+    expect((await run(["notifications"], a)).out.channels).toHaveLength(1);
+    const on = await run(["notifications", "on", "deployment.rolled_back", "--channel", "email"], a);
+    expect(on.out).toMatchObject({ events: ["deployment.succeeded", "deployment.rolled_back"], channel: "email", enabled: true });
+    await run(["notifications", "off", "deployment.failed", "--channel", "slack"], a);
+    expect(a.of("PATCH", "/v1/orgs/org_1/alert-rules")[1]!.body).toEqual({ events: ["deployment.failed"], channel: "nch_1", enabled: false });
+    expect((await run(["notifications", "connect", "slack"], a)).out.error.code).toBe("notification.url_from_stdin");
+    await run(["notifications", "connect", "slack", "--stdin"], a, "https://hooks.slack.com/services/x\n");
+    expect(a.of("POST", "/v1/orgs/org_1/notification-channels")[0]!.body).toEqual({ kind: "slack", url: "https://hooks.slack.com/services/x" });
+    expect((await run(["notifications", "test", "slack"], a)).out).toEqual({ tested: "nch_1" });
+    expect((await run(["notifications", "on", "no.such", "--channel", "email"], a)).out.error.code).toBe("notification.unknown_event");
+    expect((await run(["notifications", "test", "discord"], a)).out.error.code).toBe("notification.channel_not_found");
+  });
+
+  it("members are read only", async () => {
+    const r = await run(["members"], api());
+    expect(r.out.members[0]).toMatchObject({ email: "dev@example.com", role: "owner" });
+    expect(r.out.next_step).toContain("dashboard");
+  });
+});
+
+describe("the files of a bucket", () => {
+  it("lists a folder, downloads without overwriting, uploads into a folder", async () => {
+    const a = api(), f = folders();
+    expect((await run(["buckets", "files", "photos", "/img", "--project", "my-app"], a, undefined, f)).out).toMatchObject({ bucket: "photos", prefix: "img/", folders: ["a/"] });
+    const g = await run(["buckets", "get", "photos", "logo.png", "--project", "my-app"], a, undefined, f);
+    expect(g.code, JSON.stringify(g.out)).toBe(0);
+    expect(readFileSync(join(f.dir, "logo.png"), "utf8")).toBe("PNG");
+    expect((await run(["buckets", "get", "photos", "logo.png", "--project", "my-app"], a, undefined, f)).out.error.code).toBe("file.exists");
+    expect((await run(["buckets", "get", "photos", "missing.png", "--project", "my-app"], a, undefined, f)).out.error.code).toBe("bucket.object_not_found");
+    const p = await run(["buckets", "put", "photos", "logo.png", "img/", "--project", "my-app"], a, undefined, f);
+    expect(p.out).toMatchObject({ bucket: "photos", key: "img/logo.png", bytes: 3, url: "https://files.example/img/logo.png" });
+    const put = a.of("PUT", "/img/logo.png")[0]!;
+    // The signed address goes to the storage: our token must not travel with it.
+    expect([put.raw!.toString(), put.auth]).toEqual(["PNG", null]);
+  });
+});
+
+describe("manage_project (MCP)", () => {
+  const tool = (a: ReturnType<typeof api>) => {
+    const f = folders();
+    const mk = (): Ctx => makeCtx({ env: { ...TOKEN, FIGALA_API_URL: API, FIGALA_CONFIG_DIR: f.cfg, FIGALA_NO_KEYCHAIN: "1" } as never, out: makeOut({ json: true, stdout: () => {}, stderr: () => {} }), interactive: false, cwd: f.dir, version: "0", fetch: a.f, sleep: async () => {} } as never);
+    return (args: Record<string, unknown>) => toolHandlers(mk, { side: "remote" }).manage_project!({ project: "my-app", ...args }, {}) as Promise<Record<string, any>>;
+  };
+
+  it("every action reaches its endpoint", async () => {
+    const a = api(), m = tool(a);
+    expect((await m({ action: "read_config" })).toml).toContain("my-app");
+    expect((await m({ action: "apply_config", toml: "project = \"my-app\"", dry_run: true })).next_step).toContain("Nothing was changed");
+    expect(await m({ action: "pause" })).toMatchObject({ status: "paused" });
+    expect(await m({ action: "resume" })).toMatchObject({ awake: true });
+    expect(await m({ action: "rename", address: "New.figala.app" })).toMatchObject({ address: "new" });
+    expect((await m({ action: "transfer", to: "maja@client.example" })).transfer.accept_url).toBe(offer.accept_url);
+    expect((await m({ action: "transfers" })).transfers).toHaveLength(1);
+    expect(await m({ action: "cancel_transfer", transfer_id: "trf_1" })).toEqual({ canceled: "trf_1" });
+    expect((await m({ action: "files" })).objects).toHaveLength(1);
+    expect(await m({ action: "file_link", key: "/logo.png" })).toMatchObject({ key: "logo.png", method: "GET" });
+    expect((await m({ action: "notifications" })).email).toEqual({ recipients: 2 });
+    expect((await m({ action: "set_notification", event: "deployment.succeeded", channel: "email", enabled: true })).goes_to).toContain("email");
+    expect((await m({ action: "connect_channel" })).channel.connect_url).toContain("t.me");
+    expect(await m({ action: "test_channel", channel: "slack" })).toMatchObject({ tested: "nch_1" });
+    expect(await m({ action: "remove_channel", channel: "slack" })).toEqual({ removed: "nch_1" });
+    expect((await m({ action: "members" })).members).toHaveLength(1);
+  });
+
+  it("a missing argument says which one", async () => {
+    const m = tool(api());
+    await expect(m({ action: "rename" })).rejects.toMatchObject({ message: "rename needs address" });
+    await expect(m({ action: "set_notification", event: "deployment.failed", channel: "email" })).rejects.toMatchObject({ message: "set_notification needs enabled" });
+  });
+});

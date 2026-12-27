@@ -32,7 +32,8 @@ export class Api {
     const send = async (bearer: string | undefined) => {
       const headers: Record<string, string> = { "user-agent": this.userAgent, accept: "application/json" };
       if (bearer) headers.authorization = `Bearer ${bearer}`;
-      if (this.auth.kind === "oauth" && this.auth.org && !o.noOrg) headers["figala-org"] = this.auth.org;
+      // An fgl_ token belongs to one organization, so it needs no header; an agency's token gets one (inOrg) for a client's.
+      if ((this.auth.kind === "oauth" || this.auth.kind === "api_token") && this.auth.org && !o.noOrg) headers["figala-org"] = this.auth.org;
       let body: string | Uint8Array | undefined;
       if (o.raw) { headers["content-type"] = o.contentType ?? "application/octet-stream"; body = o.raw; }
       else if (o.body !== undefined) { headers["content-type"] = "application/json"; body = JSON.stringify(o.body); }
@@ -53,6 +54,22 @@ export class Api {
     try { body = text ? JSON.parse(text) : undefined; } catch { body = text; }
     if (res.ok || o.allow?.includes(res.status)) return { status: res.status, data: (body?.data ?? body) as T, body };
     throw apiError(res.status, body);
+  }
+
+  /** A file from the API (a PDF, a ZIP): its bytes and the name the server gives it. */
+  async download(path: string): Promise<{ name: string; bytes: Uint8Array }> {
+    const headers: Record<string, string> = { "user-agent": this.userAgent };
+    if (this.auth.bearer) headers.authorization = `Bearer ${this.auth.bearer}`;
+    if ((this.auth.kind === "oauth" || this.auth.kind === "api_token") && this.auth.org) headers["figala-org"] = this.auth.org;
+    const res = await this.fetch(new URL(`${this.base}${path}`), { headers, redirect: "manual" });
+    if (!res.ok) {
+      const t = await res.text();
+      let b: any; try { b = JSON.parse(t); } catch { b = t; }
+      throw apiError(res.status, b);
+    }
+    // Only the last part of the name: it must not leave the folder.
+    const name = decodeURIComponent(/filename\*=UTF-8''([^;]+)/i.exec(res.headers.get("content-disposition") ?? "")?.[1] ?? "").split(/[\\/]/).pop()?.replace(/^\.+/, "") || "download";
+    return { name, bytes: new Uint8Array(await res.arrayBuffer()) };
   }
 
   /** An event stream (SSE): yields {event, data} until the server closes it. */

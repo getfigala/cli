@@ -20,7 +20,7 @@ let f: { cfg: string; dir: string };
 beforeEach(() => { f = folders(); });
 
 const proj = { id: "prj_9", slug: "my-app", name: "my-app", plan: "pro", url: "https://my-app.figala.app", status: "active" };
-const overview = { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app", environments: [{ id: "env_9", name: "production", kind: "production" }],
+const overview = { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app", environments: [{ id: "env_9", name: "prod", kind: "production" }],
   services: [{ id: "svc_9", name: "web", type: "web", primary: true, urls: ["https://my-app.figala.app"], environment_id: "env_9", live_deployment_id: "dep_2",
     last_deployment: { id: "dep_2", status: "live", failure: null } }] };
 const routes = (extra: Record<string, Handler> = {}): Record<string, Handler> => ({
@@ -54,10 +54,10 @@ const call = async (c: Client, name: string, args: Record<string, unknown> = {})
 };
 
 describe("local MCP", () => {
-  it("lists the 39 local tools; whoami signed out points to login, signed in gives the account", async () => {
+  it("lists the 40 local tools; whoami signed out points to login, signed in gives the account", async () => {
     const out = connect(fakeApi(routes()), {});
     await out.ready;
-    expect((await out.c.listTools()).tools).toHaveLength(39);
+    expect((await out.c.listTools()).tools).toHaveLength(40);
     const w = await call(out.c, "whoami");
     expect(w.body).toMatchObject({ signed_in: false, next_step: expect.stringMatching(/login/) });
     const inn = connect(fakeApi(routes()), TOKEN);
@@ -218,7 +218,7 @@ describe("local MCP", () => {
     expect((tooLong.content as Array<{ text: string }>)[0]!.text).toMatch(/wait_seconds/);
   });
 
-  it("the remote side (the panel runs these): 38 tools, no folder and no config file; a missing project points to list_projects", async () => {
+  it("the remote side (the panel runs these): 39 tools, no folder and no config file; a missing project points to list_projects", async () => {
     const api = fakeApi(routes());
     const mk = () => makeCtx({ env: { FIGALA_CONFIG_DIR: f.cfg, FIGALA_NO_KEYCHAIN: "1", FIGALA_API_URL: API, ...TOKEN }, out: makeOut({ json: true, stdout: () => {}, stderr: () => {} }),
       interactive: false, cwd: "/nonexistent/figala-remote", version: "0.2.0", fetch: api.f, sleep: async () => {} });
@@ -226,7 +226,7 @@ describe("local MCP", () => {
     const c = new Client({ name: "t", version: "0" }, { versionNegotiation: { mode: "legacy" } });
     await c.connect(new StreamableHTTPClientTransport(new URL("http://remote.test/mcp"), { fetch: (u, i) => handler.fetch(new Request(u, i)) }));
     const tools = (await c.listTools()).tools;
-    expect(tools).toHaveLength(38);
+    expect(tools).toHaveLength(39);
     expect(tools.some((t) => t.name === "login")).toBe(false);
     const d = await call(c, "deploy", { project: "my-app" });
     expect(d.body.error).toMatchObject({ code: "deploy.source_required", next_step: expect.stringMatching(/repo true.*figala mcp/) });
@@ -242,8 +242,8 @@ describe("local MCP", () => {
     await c.close();
   });
 
-  it("create_project without a plan: free in a per-project organization, the shared pool in a Studio one; a given plan stays", async () => {
-    for (const [kind, want, given] of [["per_project", "free", undefined], ["studio", "pool", undefined], ["agency", "pool", undefined], ["per_project", "pro", "pro"]] as const) {
+  it("create_project without a plan: free in a per-project organization, the shared pool in a Business one; a given plan stays", async () => {
+    for (const [kind, want, given] of [["per_project", "free", undefined], ["business", "pool", undefined], ["per_project", "pro", "pro"]] as const) {
       const api = fakeApi(routes({
         "GET /v1/me": () => json({ data: { user: null, organization: { id: "org_1", slug: "dev", plan_kind: kind }, organizations: [], auth: { type: "api_token", scopes: ["admin"] } } }),
         "POST /v1/projects": (c) => json({ data: { id: "prj_new", slug: "shop", plan: (c.body as { plan: string }).plan } }, 201),
@@ -274,6 +274,27 @@ describe("local MCP", () => {
     await c.close();
   });
 
+  it("add_domain and mail_dns_status hand over the one-click link or the provider's DNS page (D118)", async () => {
+    const one = "https://dash.cloudflare.com/domainconnect/v2/x/apply?sig=y";
+    const provider = { id: "cloudflare", name: "Cloudflare", dns_url: "https://dash.cloudflare.com/", notes: ["dns_only"] };
+    const api = fakeApi(routes({
+      "POST /v1/services/svc_9/domains": () => json({ data: { id: "dom_1", hostname: "shop.example.com", status: "pending_dns", warnings: [], records: [{ type: "CNAME", name: "shop.example.com", value: "x.cname.figala.app" }] } }, 201),
+      "GET /v1/domains/dom_1/connect": () => json({ data: { zone: "example.com", provider, one_click: { url: one, provider: "Cloudflare" }, one_click_reason: null } }),
+      "GET /v1/projects/prj_9/mail/domains/example.com": () => json({ data: { name: "example.com", state: "pending_dns", records: [{ type: "CNAME", name: "ahasend._domainkey.example.com", value: "k1-1.dk.figala.app" }] } }),
+      "GET /v1/projects/prj_9/mail/domains/example.com/connect": () => json({ data: { zone: "example.com", provider, one_click: null, one_click_reason: "template" } }),
+    }));
+    const { c, ready } = connect(api, TOKEN);
+    await ready;
+    const d = await call(c, "add_domain", { project: "my-app", hostname: "shop.example.com" });
+    expect(d.body).toMatchObject({ one_click_url: one, dns_provider: "Cloudflare", records: [{ host: "shop" }] });
+    expect(d.body.next_step).toContain("Give the user one_click_url");
+    expect(d.body).not.toHaveProperty("dns_notes");
+    const m = await call(c, "mail_dns_status", { project: "my-app", domain: "example.com" });
+    expect(m.body).toMatchObject({ dns_url: provider.dns_url, dns_notes: [expect.stringContaining("grey cloud")], records: [{ host: "ahasend._domainkey" }] });
+    expect(m.body).not.toHaveProperty("one_click_url");
+    await c.close();
+  });
+
   for (const [label, command, args] of [["node src/bin.ts", process.execPath, [join(import.meta.dirname, "..", "src", "bin.ts"), "mcp"]],
     ...(process.env.FIGALA_BIN ? [["the compiled binary", process.env.FIGALA_BIN, ["mcp"]]] : [])] as Array<[string, string, string[]]>) {
   it(`as a real stdio process (${label} mcp): tools/list and a call, nothing else on stdout`, async () => {
@@ -286,7 +307,7 @@ describe("local MCP", () => {
     const c = new Client({ name: "t", version: "0" }, { versionNegotiation: { mode: "legacy" } });
     await c.connect(new StdioClientTransport({ command, args, cwd: f.dir, stderr: "ignore",
       env: { PATH: process.env.PATH ?? "", FIGALA_CONFIG_DIR: f.cfg, FIGALA_NO_KEYCHAIN: "1", FIGALA_API_URL: base, FIGALA_TOKEN: "fgl_abcdefghijklmnop" } }));
-    expect((await c.listTools()).tools).toHaveLength(39);
+    expect((await c.listTools()).tools).toHaveLength(40);
     const w = await call(c, "whoami");
     expect(w.body).toMatchObject({ signed_in: true, user: { email: "stdio@example.com" } });
     await c.close();

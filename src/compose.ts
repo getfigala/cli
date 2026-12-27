@@ -440,6 +440,6 @@ export function composeToFigala(text: string, opts: { project?: string | null } 
   for (const it of apps) if (it.engine) note("info", it.key, "stays a container inside the project: the plan includes one managed database per environment.");
   const built = apps.filter((a) => !a.image);
   if (built.length > 1) note("info", null, `${built.length} services are built from this folder: deploy them one by one (figala deploy --service <name>).`);
-  if (apps.length > 3) note("info", null, `${apps.length} services: the Pro plan has room for 3, Business for 10.`);
+  if (apps.length > 3) note("info", null, `${apps.length} services: the Pro plan has room for 3; on Business the services share the memory of the organization.`);
   return { toml: `${lines.join("\n")}\n`, web: primary?.name ?? null, services: result, set_after: setAfter, notes };
 }

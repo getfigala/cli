@@ -1,7 +1,7 @@
 // `figala deploy [folder]`: pack and upload the folder, build, deploy, and wait until it is live or failed.
 //
 // - Signed in: the project from --project, the linked project or figala.toml (created if it does not exist yet, with
-//   --plan; default free, or the shared pool in a Studio or Agency organization), the service from --service or the
+//   --plan; default free, or the shared pool in an organization on the Business plan), the service from --service or the
 //   primary one (created as `web` if the project has none). A figala.toml in the folder is applied first (PUT
 //   /v1/projects/{id}/config: services, databases, variables, predeploy), so this deployment already runs with it; an
 //   invalid file stops before the upload with every error at once.

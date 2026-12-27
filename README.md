@@ -24,8 +24,10 @@ and other musl systems `apk add libstdc++ libgcc` first), or `brew install getfi
 | `figala logout` | Removes the stored credentials. |
 | `figala whoami` | The user, the organization, the scopes. |
 | `figala orgs [use <slug>]` | The organizations; sets the default one. |
-| `figala projects` | The organization's projects. |
+| `figala projects [delete \| deleted \| restore \| erase]` | The organization's projects. A deleted one can be restored for 7 days. |
+| `figala services [delete \| deleted \| restore]` | The project's services; a deleted one comes back with its volume for 7 days. |
 | `figala init` | Writes `figala.toml` from the folder's Docker Compose file (`--from <file>` for another one), or from what the folder looks like. |
+| `figala config [show \| apply [file]]` | The project's live settings as `figala.toml`, or change them from a file; `--dry-run` shows what would change. |
 | `figala link [project]` | Links the folder to a project. |
 | `figala status` | The project's services and their deployments. |
 | `figala logs [-f] [--since 1h] [-q text]` | The service's log; `--build` for the build log. With `--json`, `-f` prints one JSON object per line. |
@@ -40,12 +42,33 @@ and other musl systems `apk add libstdc++ libgcc` first), or `brew install getfi
 | `figala db connect [--port n]`, `figala db shell [-- psql args]` | The database through a tunnel (a WebSocket to the platform, a local port on 127.0.0.1): no public access needed. `shell` starts `psql` (`mariadb`, `valkey-cli`) with the password in its environment, never on its command line. For an agent `connect` prints the password only with `--show-password`. |
 | `figala run -- <command>` | A local command with the service's variables, secrets included; the databases they point to are reached through local tunnels (`DATABASE_URL`, `PGHOST`, … rewritten to 127.0.0.1). `FIGALA_TOKEN` is not passed on; the exit code is the command's. |
 | `figala git connect <owner/repo>` | A push to the branch deploys. |
+| `figala buckets [files \| get \| put \| delete]` | File storage: browse, download, upload. |
+| `figala wp -- <arguments>` | WP-CLI on a WordPress service, in a one-off job. |
+| `figala protection [on \| off]` | Who can open the app: your organization or everyone. |
+| `figala pause`, `resume`, `rename <name>`, `check-name <name>` | A free project: stop it, start it again, change its address. |
+| `figala notifications [connect \| test \| on \| off]` | Slack, Discord, Telegram and email: which event goes where. |
+| `figala members` | Who is in the organization, with which role. |
+| `figala transfer <organization or email>` | Hands the project over: they accept it, and it is theirs without downtime. |
 | `figala templates [deploy <id> --repo <name>]` | Templates as a new GitHub repository. |
 | `figala previews [approve \| sleep \| wake \| protect]` | Pull request previews. |
 | `figala export [--download <dir>]` | The whole project: databases, volumes, files, variables. |
 | `figala mail [enable \| domains \| smtp \| log \| stats \| suppressions]` | App email. |
 
 `figala help --json` describes every command and flag.
+
+### Figala for Agencies
+
+For web agencies and freelancers with an [agency workspace](https://agencies.figala.dev) (free). An agent works with the same
+commands. Documents, reports and the launch invitation go out only with `--yes`.
+
+| Command | What it does |
+|---|---|
+| `figala agency [register \| overview \| tasks \| reports \| forms \| files \| revenue]` | The workspace: what needs doing, enquiry forms, client reports, your share. |
+| `figala clients [add \| show \| note \| room \| new-project]` | The clients, the private page each of them sees, and their projects. |
+| `figala share "<version>"` | Names what is live as a version for the client; `present <number>` puts an earlier one live. |
+| `figala share comments`, `reply`, `resolve` | The comments the client pinned to the page. |
+| `figala documents [create \| send \| remind \| pdf]` | Proposals and contracts from templates. Your own signature is given in the dashboard. |
+| `figala launch [check \| send]` | The checklist before the launch, and the invitation that hands the project over to the client. |
 
 ## For agents and CI
 

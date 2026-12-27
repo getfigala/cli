@@ -8,9 +8,9 @@ import * as z from "zod/v4";
 import { buildServer, type Handler, TOOLS, toolsFor } from "../src/index.ts";
 
 describe("the tool list", () => {
-  it("39 tools locally, 38 remotely (login is local), under the 40 of Cursor; valid unique names in a fixed order", () => {
-    expect(toolsFor("local")).toHaveLength(39);
-    expect(toolsFor("remote")).toHaveLength(38);
+  it("40 tools locally, 39 remotely (login is local), within the 40 of Cursor; valid unique names in a fixed order", () => {
+    expect(toolsFor("local")).toHaveLength(40);
+    expect(toolsFor("remote")).toHaveLength(39);
     const names = TOOLS.map((t) => t.name);
     expect(new Set(names).size).toBe(names.length);
     for (const n of names) expect(n).toMatch(/^[a-z_]{3,40}$/);
@@ -109,5 +109,14 @@ describe("the server", () => {
       await c.close();
     }
     expect(calls).toHaveLength(2);
+  });
+
+  it("no tool waits past the clients' 60-second request limit (run_job and wordpress waited exactly 60 until 12-24)", () => {
+    const waiting = TOOLS.map((t) => [t.name, (t.input as unknown as { shape: Record<string, { safeParse(v: unknown): { success: boolean; data?: unknown } }> }).shape.wait_seconds] as const).filter(([, w]) => w);
+    expect(waiting.map(([n]) => n)).toEqual(expect.arrayContaining(["deployment_status", "database_status", "run_job", "wordpress"]));
+    for (const [name, w] of waiting) {
+      expect(w!.safeParse(51).success, name).toBe(false);
+      expect(Number(w!.safeParse(undefined).data ?? 0), name).toBeLessThanOrEqual(50);
+    }
   });
 });

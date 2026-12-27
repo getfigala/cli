@@ -8,11 +8,12 @@
 //   figala mail stats [--days n]
 //   figala mail suppressions [list] | remove <address>
 import { type Ctx, confirm, serviceTarget } from "../context.ts";
+import { connectInfo, dnsFields, dnsStep, withHosts } from "../dns-help.ts";
 import { CliError, EXIT, table, UsageError } from "../output.ts";
 
 export interface MailFlags { project?: string | undefined; service?: string | undefined; recipient?: string | undefined; status?: string | undefined;
   limit?: number | undefined; days?: number | undefined; yes: boolean }
-type Rec = { type: string; name: string; value: string };
+type Rec = { type: string; name: string; host?: string; value: string };
 
 export async function mail(ctx: Ctx, sub: string | undefined, args: string[], flags: MailFlags) {
   const { api, project, svc } = await serviceTarget(ctx, flags);
@@ -40,9 +41,10 @@ export async function mail(ctx: Ctx, sub: string | undefined, args: string[], fl
       if (!name) throw new UsageError(`usage: figala mail domains ${op} <name>`);
       if (op === "add" || op === "status") {
         const d = op === "add" ? (await api.request<any>("POST", `${base}/domains`, { body: { name } })).data : (await api.request<any>("GET", `${base}/domains/${encodeURIComponent(name)}`)).data;
-        const recs = (d.records ?? []) as Rec[];
-        const next = d.state === "active" ? null : `Set these records at the DNS provider of ${d.name}; the platform checks on its own (\`figala mail domains status ${d.name}\`).`;
-        ctx.out.result({ ...d, ...(next ? { next_step: next } : {}) }, `${d.name}: ${d.state}${d.state_reason ? ` (${d.state_reason})` : ""}${recs.length ? `\n${table(recs, ["type", "name", "value"])}` : ""}${next ? `\n${next}` : ""}`);
+        const c = d.state === "active" ? null : await connectInfo(api, `${base}/domains/${encodeURIComponent(name)}`);
+        const recs = withHosts((d.records ?? []) as Rec[], c), dns = dnsFields(c, recs);
+        const next = d.state === "active" ? null : `${dnsStep(c)} The platform checks on its own (\`figala mail domains status ${d.name}\`).`;
+        ctx.out.result({ ...d, records: recs, ...dns, ...(next ? { next_step: next } : {}) }, `${d.name}: ${d.state}${d.state_reason ? ` (${d.state_reason})` : ""}${recs.length ? `\n${table(recs, ["type", c?.zone ? "host" : "name", "value"])}${dns.dns_notes?.map((n) => `\nnote: ${n}`).join("") ?? ""}` : ""}${next ? `\n${next}` : ""}`);
         return EXIT.ok;
       }
       if (op === "remove") {

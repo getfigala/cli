@@ -20,6 +20,8 @@ export interface ToolDef {
   readOnly: boolean;
   destructive?: boolean;
   idempotent?: boolean;
+  /** It reaches people outside the workspace (an email to a client): openWorldHint. */
+  openWorld?: boolean;
   /** Only on one of the servers (login and the local folder only locally). */
   only?: Where;
   /** A person approves every call (Claude Code: `anthropic/requiresUserInteraction`). */
@@ -54,7 +56,7 @@ export const TOOLS: ToolDef[] = [
     input: z.object({
       name: z.string().min(1).max(100).describe("Display name"),
       slug: z.string().optional().describe("3-24 characters [a-z0-9-], starts with a letter, no --; default: derived from the name"),
-      plan: z.enum(["free", "pro", "business", "pool"]).optional().describe("Default: free (forever free, on <name>.figala.app), or pool in a Studio or Agency organization"),
+      plan: z.enum(["free", "pro", "pool"]).optional().describe("Default: free (forever free, on <name>.figala.app), or pool in an organization on the Business plan (its projects share one pool)"),
     }) }),
   t({ name: "validate_config", title: "Validate figala.toml, or make one from Docker Compose", scope: "read", readOnly: true, idempotent: true,
     description: "Check a figala.toml without deploying: every error at once, with the key path, line and column. Pass the text, or locally the folder that holds figala.toml. With compose (the text of a docker-compose.yml) it returns the matching figala.toml: containers as services, Postgres, MariaDB or Redis as the managed database, addresses and passwords as references, plus notes and the variables to set after the first deploy (set_after). Nothing is created.",
@@ -167,7 +169,7 @@ export const TOOLS: ToolDef[] = [
       command: z.string().min(1).max(64_000).optional().describe("The command (/bin/sh -c)"),
       job_id: z.string().optional().describe("Keep waiting for this job instead of starting one"),
       timeout_seconds: z.int().min(10).max(3600).optional().describe("The job's own limit (default 900)"),
-      wait_seconds: z.int().min(1).max(110).default(60).describe("How long this call waits") }) }),
+      wait_seconds: z.int().min(1).max(50).default(45).describe("How long this call waits (clients give up on a call after 60 seconds)") }) }),
   t({ name: "wordpress", title: "Run WP-CLI on a WordPress site", scope: "deploy", readOnly: false,
     description: "Run a WP-CLI command (developer.wordpress.org/cli/commands) in a Figala Sites (WordPress) service's container, with its database and files: content (post, term, menu, comment, media), plugins and themes, options, users, search-replace, export, cache, cron, core updates. args are the words after `wp`, for example [\"post\",\"list\",\"--post_type=page\",\"--format=json\"]. Plugins' own commands work too (wp redis, wp wc, …). Not available: eval, shell, db, config, cli, package and password hashes (the site's secrets stay inside). It runs as a one-off job (usually 10-40 s) and returns the output with secrets masked; if it is still running, call again with job_id. A plugin from wordpress.org is checked first: a closed one is refused, a long unmaintained one is flagged. Installing a plugin from a URL or ZIP needs the user's confirmation. Before every change the site is backed up automatically (the database and the plugins and themes, the newest 10 kept): [\"figala\",\"backups\"] lists them, [\"figala\",\"restore\",\"--last\"] or [\"figala\",\"restore\",\"<id>\"] undoes (it saves the current state first; it needs the user's confirmation, because changes since the backup, comments and orders too, are replaced). After a content change the edge cache of the site is purged by the site itself.",
     input: z.object({
@@ -175,7 +177,7 @@ export const TOOLS: ToolDef[] = [
       args: z.array(z.string().max(32_000)).min(1).max(64).optional().describe("The WP-CLI arguments after `wp` (a page's content fits in one: at most 32 000 characters each)"),
       job_id: z.string().optional().describe("Keep waiting for an earlier call that was still running"),
       timeout_seconds: z.int().min(10).max(900).default(300).describe("The job's time limit"),
-      wait_seconds: z.int().min(5).max(120).default(60).describe("How long this call waits for the output"),
+      wait_seconds: z.int().min(5).max(50).default(45).describe("How long this call waits for the output (clients give up on a call after 60 seconds)"),
     }),
     confirm: (a) => {
       const args = (a.args as string[] | undefined) ?? [];
@@ -184,7 +186,7 @@ export const TOOLS: ToolDef[] = [
       return kulso.length ? `Install a plugin from outside the wordpress.org directory (${kulso.join(", ")})? Its code runs on the site with full access.` : null;
     } }),
   t({ name: "add_domain", title: "Add a custom domain", scope: "deploy", readOnly: false,
-    description: "Attach a custom domain to a service: returns the DNS records the user sets at their DNS provider (the _figala TXT and a CNAME; for an apex domain the way that fits the provider). Then domain_status with check true. A <name>.figala.app hostname instead renames the free project's address (the old one redirects for 30 days; once every 30 days).",
+    description: "Attach a custom domain to a service: returns the DNS records the user sets at their DNS provider (the _figala TXT and a CNAME; for an apex domain the way that fits the provider), dns_url (the provider's DNS page) and, where the provider supports it, one_click_url: the user signs in there and approves the records. Then domain_status with check true. A <name>.figala.app hostname instead renames the free project's address (the old one redirects for 30 days; once every 30 days).",
     input: z.object({ project, service, hostname: z.string().min(3).max(253),
       apex_mode: z.enum(["cloudflare", "redirect", "serve"]).optional().describe("Only for an apex domain"),
       migration: z.boolean().optional().describe("The domain still serves elsewhere: certificate first, then the switch") }) }),
@@ -215,7 +217,7 @@ export const TOOLS: ToolDef[] = [
     description: "Export the whole project (EU Data Act, free): database dumps, volumes, file list, variables with secrets, figala.toml. Returns export_id; call again with export_id for the status and, when ready, one-hour download links.",
     input: z.object({ project, export_id: z.string().optional().describe("An earlier export: its status and parts instead of a new export") }) }),
   t({ name: "mail_setup", title: "Set up app email", scope: "deploy", readOnly: false, idempotent: true,
-    description: "Turn app email on or off for the project (each service gets SMTP_URL), and optionally add a sending domain: the result has the domain's three CNAMEs for the user's DNS. Returns the status and the monthly limit.",
+    description: "Turn app email on or off for the project (each service gets SMTP_URL), and optionally add a sending domain: the result has the domain's three CNAMEs for the user's DNS. Until a domain is active, mail goes from <name>@apps.figala.app to anyone (50 a day, 200 a month). Returns the status and the monthly limit.",
     input: z.object({ project, enabled: z.boolean().optional(), domain: z.string().optional().describe("The sending domain's root, for example shop.example") }) }),
   t({ name: "create_smtp_credential", title: "Create an SMTP credential", scope: "admin", readOnly: false,
     description: "A manual SMTP credential for a service. The password is not returned: services get ${{mail.SMTP_URL}} automatically; for outside use the user sees it once in the panel or the CLI (figala mail smtp create).",
@@ -227,8 +229,26 @@ export const TOOLS: ToolDef[] = [
     description: "Addresses the gate refuses (bounced, complained). Removing one is not here (CLI or panel).",
     input: z.object({ project, limit: z.int().min(1).max(200).default(50) }) }),
   t({ name: "mail_dns_status", title: "Sending domain records", scope: "read", readOnly: true, idempotent: true,
-    description: "A sending domain's state and its records (three CNAMEs and DMARC), each with what DNS shows now.",
+    description: "A sending domain's state and its records (three CNAMEs and DMARC), each with what DNS shows now; while it is not active, dns_url and one_click_url for the user where available.",
     input: z.object({ project, domain: z.string().describe("The sending domain's root") }) }),
+  t({ name: "manage_project", title: "Manage a project", scope: "deploy", readOnly: false, openWorld: true,
+    description: "What has no tool of its own. Settings: read_config (the live figala.toml, no secret values), apply_config (toml; dry_run true only says what would change). Free project: pause (the app and database stop, the data stays), resume, rename (address; the old one redirects for 30 days). Handover: transfer (an organization's slug or an email gets an offer by email; after they accept, the project is theirs), transfers, cancel_transfer. File storage: files (one folder), file_link (download or upload address, 15 minutes). Notifications of the organization: notifications (channels, events), set_notification, connect_channel (telegram: a link for the user; Slack and Discord addresses are secret, so with the CLI or the panel), test_channel, remove_channel. members lists the people; changing them is for a signed-in person in the panel.",
+    input: z.object({
+      action: z.enum(["read_config", "apply_config", "pause", "resume", "rename", "transfer", "transfers", "cancel_transfer", "files", "file_link", "notifications", "set_notification", "connect_channel", "test_channel", "remove_channel", "members"]),
+      project,
+      toml: z.string().max(65_536).optional().describe("apply_config: the whole figala.toml"), dry_run: z.boolean().optional().describe("apply_config: only say what would change"),
+      address: z.string().max(80).optional().describe("rename: the new name; gives <name>.figala.app"),
+      to: z.string().max(254).optional().describe("transfer: the receiver's organization slug or email"), note: z.string().max(500).optional().describe("transfer: a short message in the email, without links"),
+      transfer_id: z.string().max(60).optional().describe("cancel_transfer: the id from transfers"),
+      bucket: z.string().max(60).optional().describe("files, file_link: the storage's name (default: the only one)"), folder: z.string().max(1024).optional().describe("files: the folder; default the root"),
+      key: z.string().max(1024).optional().describe("file_link: the file's path"), upload: z.boolean().optional().describe("file_link: an address to PUT the file to"), cursor: z.string().max(2048).optional().describe("files: next_cursor of the page before"),
+      event: z.string().max(64).optional().describe("set_notification: an event, for example deployment.failed"), channel: z.string().max(60).optional().describe("email, a channel's id, or its kind if there is one of it"), enabled: z.boolean().optional().describe("set_notification: true sends it there"),
+      group: z.boolean().optional().describe("connect_channel: a Telegram group instead of a private chat"),
+    }),
+    confirm: (a) => a.action === "pause" ? `Pause ${a.project ? String(a.project) : "the project"}? The app and its database stop until it is resumed; the data stays.`
+      : a.action === "transfer" ? `Offer ${a.project ? String(a.project) : "the project"} to ${String(a.to ?? "")}? They get an email; after they accept, the project is theirs.`
+      : a.action === "rename" ? `Change the address to ${String(a.address ?? "")}.figala.app? The old one redirects for 30 days, and the next change is possible in 30 days.`
+      : a.action === "remove_channel" ? `Remove the notification channel ${String(a.channel ?? "")}?` : null }),
 ];
 
 export const INSTRUCTIONS = [

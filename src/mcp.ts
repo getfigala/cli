@@ -4,9 +4,10 @@
 // sign-in (FIGALA_TOKEN, the keychain or the file), in the folder the client started the server in. A fresh context per
 // call, so a sign-in, a link or a sandbox made by one call is seen by the next. stdout is the JSON-RPC channel.
 import { readFileSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { buildServer, type Handler } from "@figala/mcp";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { isAgency } from "./agency.ts";
 import { Api } from "./api.ts";
 import { type Ctx, type CtxOptions, makeCtx } from "./context.ts";
 import { startDeploy } from "./commands/deploy.ts";
@@ -22,7 +23,7 @@ function inside(ctx: Ctx, folder: string | undefined) {
   const dir = resolve(base, folder ?? ".");
   const rel = relative(base, dir);
   if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new CliError(`the folder must be inside ${base}`, EXIT.usage, { code: "mcp.folder_outside", next_step: "Pass a folder relative to the project folder, or run the CLI there." });
+    throw new CliError(`the path must be inside ${base}`, EXIT.usage, { code: "mcp.folder_outside", next_step: "Pass a folder relative to the project folder, or run the CLI there." });
   }
   return dir;
 }
@@ -40,8 +41,27 @@ async function deployFolder(ctx: Ctx, a: A): Promise<A> {
   return out;
 }
 
+/** A file to upload (a PDF for a document): from the working folder only. */
+function readFile(ctx: Ctx, path: string) {
+  const file = inside(ctx, path);
+  try { return { name: basename(file), bytes: new Uint8Array(readFileSync(file)) }; }
+  catch { throw new CliError(`cannot read ${path}`, EXIT.usage, { code: "mcp.no_such_file", next_step: "Pass a file relative to the working folder." }); }
+}
+
+/**
+ * The server of one connection. An agency gets its tools too; that takes one call to the API, and when it does not answer in
+ * four seconds (or nobody is signed in) the list is the usual one.
+ */
+export async function localServer(mk: () => Ctx, version: string) {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<boolean>((r) => { timer = setTimeout(() => r(false), 4000); });
+  const agency = await Promise.race([isAgency(mk()).catch(() => false), late]);
+  clearTimeout(timer);
+  return buildServer({ where: "local", version, handlers: localHandlers(mk), agency });
+}
+
 export function localHandlers(mk: () => Ctx): Record<string, Handler> {
-  const shared = toolHandlers(mk, { side: "local", deployFolder, readConfig: (ctx, a) => readFileSync(resolve(inside(ctx, a.folder), "figala.toml"), "utf8") });
+  const shared = toolHandlers(mk, { side: "local", deployFolder, readConfig: (ctx, a) => readFileSync(resolve(inside(ctx, a.folder), "figala.toml"), "utf8"), readFile });
   return {
     ...shared,
     login: async () => {
@@ -57,7 +77,7 @@ export function runMcp(opts: CtxOptions, version: string) {
   // Messages to stderr only: stdout belongs to JSON-RPC.
   const out = makeOut({ json: true, stdout: () => {}, stderr: (s) => { process.stderr.write(s); } });
   const mk = () => makeCtx({ ...opts, out, interactive: false });
-  const handle = serveStdio(() => buildServer({ where: "local", version, handlers: localHandlers(mk) }));
+  const handle = serveStdio(() => localServer(mk, version));
   process.stderr.write(`figala mcp ${version}: ready on stdio (${relative(process.cwd(), opts.cwd ?? process.cwd()) || "."})\n`);
   process.on("SIGTERM", () => void handle.close());
   return EXIT.ok;

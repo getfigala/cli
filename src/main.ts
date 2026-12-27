@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { parseArgs, type ParseArgsConfig } from "node:util";
 import { Api } from "./api.ts";
 import { type Ctx, makeCtx } from "./context.ts";
+import { agency, clients, documents, launch, share, USAGE as AGENCY_USAGE } from "./commands/agency.ts";
 import { claim } from "./commands/claim.ts";
 import { deploy } from "./commands/deploy.ts";
 import { logs } from "./commands/logs.ts";
@@ -20,6 +21,7 @@ import { resumeCmd } from "./commands/resume.ts";
 import { exportCmd } from "./commands/export.ts";
 import { jobList, jobLogs, jobRun, jobStatus } from "./commands/job.ts";
 import { mail } from "./commands/mail.ts";
+import { configCmd, membersCmd, notificationsCmd, pauseCmd, transferCmd } from "./commands/manage.ts";
 import { previews } from "./commands/previews.ts";
 import { protection } from "./commands/protection.ts";
 import { wp } from "./commands/wp.ts";
@@ -68,6 +70,11 @@ const WAIT: Record<string, Opt> = {
   "no-wait": { type: "boolean", desc: "return without waiting" },
   timeout: { type: "string", desc: "seconds to wait (default 900)" },
 };
+const CLIENT: Opt = { type: "string", desc: "the client's name, email or id" };
+const PERSON: Record<string, Opt> = {
+  email: { type: "string", desc: "the email address" }, website: { type: "string", desc: "the website" }, country: { type: "string", desc: "two-letter country code" },
+  "legal-name": { type: "string", desc: "the legal name in documents" }, address: { type: "string", desc: "the postal address in documents" }, "tax-id": { type: "string", desc: "tax or VAT number in documents" },
+};
 const target = (v: Values) => ({ project: str(v.project), service: str(v.service) });
 const wait = (v: Values) => ({ wait: !v["no-wait"], timeoutSec: num(v.timeout, "timeout", 900) });
 
@@ -95,8 +102,11 @@ const COMMANDS: Record<string, Command> = {
   services: { summary: "The project's services; delete one (asks first; restorable with its volume for 7 days), list and restore deleted ones", usage: "figala services [list | delete <name> --yes | deleted | restore <name>] [--env <environment>]",
     options: { project: TARGET.project!, env: { type: "string", desc: "environment name (default: production)" } },
     run: (ctx, v, a) => services(ctx, a, { project: str(v.project), env: str(v.env), yes: !!v.yes }) },
-  buckets: { summary: "File storage: list, delete (asks first, permanent); create it in figala.toml", usage: "figala buckets [list | delete <name> --yes]",
-    options: { project: TARGET.project! }, run: (ctx, v, a) => buckets(ctx, a, { project: str(v.project), yes: !!v.yes }) },
+  buckets: { summary: "File storage: list it, browse, download and upload files, delete one (asks first, permanent); create it in figala.toml",
+    usage: "figala buckets [list | files <name> [<folder>] | get <name> <key> | put <name> <file> [<key>] | delete <name> --yes]",
+    options: { project: TARGET.project!, out: { type: "string", desc: "get: the file to write (default: the key's last part)" }, link: { type: "boolean", desc: "get: only a download link, open for 15 minutes" },
+      force: { type: "boolean", desc: "get: overwrite the file" }, cursor: { type: "string", desc: "files: next_cursor of the page before" } },
+    run: (ctx, v, a) => buckets(ctx, a, { project: str(v.project), yes: !!v.yes, out: str(v.out), link: !!v.link, force: !!v.force, cursor: str(v.cursor) }) },
   init: {
     summary: "Write figala.toml from the folder's Docker Compose file, or from what the folder looks like (no API call)",
     usage: "figala init [--name <name>] [--from <compose file>] [--force]",
@@ -113,11 +123,11 @@ const COMMANDS: Record<string, Command> = {
   },
   deploy: {
     summary: "Upload the folder, build and deploy it; waits until it is live (works without an account)",
-    usage: "figala deploy [<folder>] [--project <p>] [--service <s>] [--env <environment>] [--plan free|pro|business] [--no-wait] [--timeout <s>]",
+    usage: "figala deploy [<folder>] [--project <p>] [--service <s>] [--env <environment>] [--plan free|pro] [--no-wait] [--timeout <s>]",
     options: {
       project: { type: "string", desc: "project slug or id (created when missing)" },
       service: { type: "string", desc: "service name (default: the primary one)" },
-      plan: { type: "string", desc: "plan of a new project (default free; pool in a Studio or Agency organization)" },
+      plan: { type: "string", desc: "plan of a new project (default free; pool in an organization on the Business plan)" },
       env: { type: "string", desc: "the environment (default production; for example pr-12)" },
       "no-wait": { type: "boolean", desc: "return once the deployment is queued" },
       timeout: { type: "string", desc: "seconds to wait (default 900)" },
@@ -269,6 +279,82 @@ const COMMANDS: Record<string, Command> = {
     usage: "figala previews [list | approve <pr> | sleep <pr> | wake <pr> | protect [<pr>] none|password|figala_login [--stdin]]",
     options: { project: TARGET.project!, stdin: { type: "boolean", desc: "protect password: read the password from stdin" } },
     run: (ctx, v, a) => previews(ctx, a[0], a.slice(1), { project: str(v.project), stdin: !!v.stdin }, ctx.readStdin),
+  },
+  agency: {
+    summary: "Figala for Agencies: register, what needs doing, settings, your own site, revenue, tasks, reports, lead forms, files, export",
+    usage: AGENCY_USAGE.agency,
+    options: {
+      ...PERSON, name: { type: "string", desc: "settings, forms: the name" }, signer: { type: "string", desc: "settings: who signs for the agency" }, "signer-title": { type: "string", desc: "settings: the signer's position" },
+      "auto-reports": { type: "string", desc: "settings: on or off, the monthly reports go out without approval" }, client: CLIENT, project: TARGET.project!,
+      status: { type: "string", desc: "tasks: open, in_progress, done or declined; reports: draft, approved or skipped" }, title: { type: "string", desc: "tasks, forms: the title" }, body: { type: "string", desc: "tasks: details" }, reply: { type: "string", desc: "tasks: the answer the client reads" },
+      due: { type: "string", desc: "tasks: the deadline (YYYY-MM-DD)" }, visible: { type: "string", desc: "tasks: yes or no, the client sees it in the room" }, request: { type: "boolean", desc: "tasks add: the client asked for it" }, all: { type: "boolean", desc: "tasks: the finished ones too" },
+      month: { type: "string", desc: "reports: the month (YYYY-MM; default: the last one)" }, note: { type: "string", desc: "reports edit: your sentence at the top" },
+      intro: { type: "string", desc: "forms: the text under the title" }, button: { type: "string", desc: "forms: the button" }, thanks: { type: "string", desc: "forms: the message after sending" },
+      field: { type: "string", multiple: true, desc: "forms: phone|company|website|budget=off|optional|required (repeatable)" }, enable: { type: "boolean", desc: "forms edit: open the form" }, disable: { type: "boolean", desc: "forms edit: close the form" },
+      limit: { type: "string", desc: "timeline: how many" }, cursor: { type: "string", desc: "timeline: next_cursor of the page before" }, out: { type: "string", desc: "export, files get: the file to write" }, force: { type: "boolean", desc: "overwrite the file" },
+    },
+    run: (ctx, v, a) => agency(ctx, a[0], a.slice(1), v),
+  },
+  clients: {
+    summary: "Agencies: the clients, their client rooms and their projects",
+    usage: AGENCY_USAGE.clients,
+    options: {
+      ...PERSON, name: { type: "string", desc: "edit: the client's name" }, contact: { type: "string", desc: "the person" }, phone: { type: "string", desc: "phone" }, stage: { type: "string", desc: "new, talking, proposal, contract, client or lost" }, "lost-reason": { type: "string", desc: "with --stage lost: why" },
+      value: { type: "string", desc: "expected one-time value, net (1200)" }, monthly: { type: "string", desc: "expected monthly value, net (49.90)" }, currency: { type: "string", desc: "default EUR" }, "next-step": { type: "string", desc: "what comes next" }, "next-step-on": { type: "string", desc: "when (YYYY-MM-DD)" },
+      query: { type: "string", short: "q", desc: "list: part of the name, the contact or the email" }, deleted: { type: "boolean", desc: "list: the deleted ones" }, new: { type: "boolean", desc: "room: a new link, the old one stops working" }, open: { type: "boolean", desc: "room: open it" }, close: { type: "boolean", desc: "room: close it" },
+      client: CLIENT, slug: { type: "string", desc: "new-project: <slug>.figala.app (default: from the name)" }, due: { type: "string", desc: "the project's deadline (YYYY-MM-DD)" }, phase: { type: "string", desc: "projects: filter; set-project: building, review or approved" },
+      "in-client-organization": { type: "boolean", desc: "new-project: in the connected client's own organization" },
+    },
+    run: (ctx, v, a) => clients(ctx, a[0], a.slice(1), v),
+  },
+  share: {
+    summary: "Agencies: name what is live as a version for the client, put an earlier one live, answer the comments",
+    usage: "figala share \"<name of the version>\" [--note <text>] | list | present <number> | comments [--all] | comment <text> [--page /about] | reply <comment id> <text> | resolve <comment id> | reopen <comment id>",
+    options: { project: TARGET.project!, note: { type: "string", desc: "what changed; the client reads it" }, all: { type: "boolean", desc: "comments: the resolved ones too" }, page: { type: "string", desc: "comment: the page it is about" }, version: { type: "string", desc: "comment, reply: the version's number" } },
+    run: (ctx, v, a) => share(ctx, a, v),
+  },
+  launch: {
+    summary: "Agencies: the checklist before the launch, and the invitation that hands the project over to the client (asks first)",
+    usage: "figala launch [check | send [--email <address>] [--message <text>] [--link-only] | cancel] [--project <p>]",
+    options: { project: TARGET.project!, email: { type: "string", desc: "send: who takes it over (default: the client's address)" }, message: { type: "string", desc: "send: a short message in the email" }, "link-only": { type: "boolean", desc: "send: no email, only the link" } },
+    run: (ctx, v, a) => launch(ctx, a[0], v),
+  },
+  documents: {
+    summary: "Agencies: proposals and contracts from templates, sent for signature (asks first), with their PDF",
+    usage: AGENCY_USAGE.documents,
+    options: {
+      client: CLIENT, project: { type: "string", desc: "the client's project it is about" }, template: { type: "string", desc: "create: the template's name or id" }, file: { type: "string", desc: "the text, a Markdown file" }, pdf: { type: "string", desc: "a PDF instead of a text" },
+      kind: { type: "string", desc: "proposal, contract or other" }, status: { type: "string", desc: "list: draft, sent, viewed, signed, accepted, declined, expired, void or open" }, title: { type: "string", desc: "the title" },
+      item: { type: "string", multiple: true, desc: "\"Website=4500\", \"Care plan=120/month\", \"Page=300 x 4\" (net; repeatable, replaces the items)" }, currency: { type: "string", desc: "default EUR" }, "valid-until": { type: "string", desc: "the last day to sign (YYYY-MM-DD)" }, "ends-on": { type: "string", desc: "when the contract ends (YYYY-MM-DD)" },
+      message: { type: "string", desc: "a short message in the email" }, signer: { type: "string", multiple: true, desc: "\"Name <address>\" (repeatable; default: the client's contact)" }, "agency-signs": { type: "boolean", desc: "the agency signs too" }, "client-only": { type: "boolean", desc: "only the client signs" },
+      "link-only": { type: "boolean", desc: "send: no email, only the link" }, out: { type: "string", desc: "pdf: the file to write" }, force: { type: "boolean", desc: "pdf: overwrite the file" },
+    },
+    run: (ctx, v, a) => documents(ctx, a[0], a.slice(1), v),
+  },
+  config: {
+    summary: "The project's live settings as figala.toml, or change them from a file (secret values are never in it)",
+    usage: "figala config [show | apply [<file>] [--dry-run]] [--project <p>]",
+    options: { project: TARGET.project!, "dry-run": { type: "boolean", desc: "apply: only say what would change" } },
+    run: (ctx, v, a) => configCmd(ctx, a, { project: str(v.project), dryRun: !!v["dry-run"] }),
+  },
+  transfer: {
+    summary: "Hand the project over to another organization or person (asks first): they get an email, and after they accept it is theirs, without downtime",
+    usage: "figala transfer <organization|email> [--note <text>] --yes | figala transfer list | figala transfer cancel <id>",
+    options: { project: TARGET.project!, note: { type: "string", desc: "a short message in the email" } },
+    run: (ctx, v, a) => transferCmd(ctx, a, { project: str(v.project), note: str(v.note), yes: !!v.yes }),
+  },
+  notifications: {
+    summary: "Who hears about what: the channels (Slack, Discord, Telegram, email) and which event goes where",
+    usage: "figala notifications [list | connect slack|discord --stdin | connect telegram [--group] | test <id> | remove <id> | on|off <event> --channel <id|email>]",
+    options: { channel: { type: "string", desc: "on, off: a channel's id, its kind if there is one of it, or email" }, stdin: { type: "boolean", desc: "connect: the webhook address from stdin" }, group: { type: "boolean", desc: "connect telegram: a group instead of a private chat" } },
+    run: (ctx, v, a) => notificationsCmd(ctx, a, { channel: str(v.channel), stdin: !!v.stdin, group: !!v.group }),
+  },
+  members: { summary: "Who is in the organization with which role, and the open invitations (changing them: in the dashboard)", usage: "figala members", options: {}, run: (ctx) => membersCmd(ctx) },
+  pause: {
+    summary: "Pause a free project (asks first): the app and its database stop, the data stays, and one of the three free places is open again",
+    usage: "figala pause [--project <p>] --yes",
+    options: { project: TARGET.project! },
+    run: (ctx, v) => pauseCmd(ctx, { project: str(v.project), yes: !!v.yes }),
   },
   resume: {
     summary: "Resume a paused free project (7 days without real traffic pause it): it runs again and wakes now",

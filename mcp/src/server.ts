@@ -7,6 +7,7 @@ import {
   inputRequired, inputResponse, McpServer, requireScopes,
 } from "@modelcontextprotocol/server";
 import * as z from "zod/v4";
+import { AGENCY_INSTRUCTIONS, AGENCY_TOOLS } from "./agency.ts";
 import { INSTRUCTIONS, type ToolDef, TOOLS, type Where } from "./tools.ts";
 
 export interface ToolContext { authInfo?: AuthInfo | undefined; signal?: AbortSignal | undefined }
@@ -18,6 +19,8 @@ export interface BuildOptions {
   handlers: Partial<Record<string, Handler>>;
   /** Remote: the verified token; each tool then asks for its scope (403 insufficient_scope before the handler runs). */
   authInfo?: AuthInfo;
+  /** The organization is an agency (Figala for Agencies): its tools are listed too. */
+  agency?: boolean;
 }
 
 const confirmSchema = z.object({ confirm: z.boolean().meta({ title: "Yes, go ahead" }) });
@@ -32,13 +35,13 @@ export function toolError(e: unknown): CallToolResult {
 export const result = (data: Record<string, unknown>): CallToolResult =>
   ({ content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data });
 
-export function toolsFor(where: Where): ToolDef[] {
-  return TOOLS.filter((t) => !t.only || t.only === where);
+export function toolsFor(where: Where, o: { agency?: boolean | undefined } = {}): ToolDef[] {
+  return [...TOOLS, ...(o.agency ? AGENCY_TOOLS : [])].filter((t) => !t.only || t.only === where);
 }
 
 export function buildServer(o: BuildOptions): McpServer {
-  const server = new McpServer({ name: "figala", version: o.version }, { instructions: INSTRUCTIONS });
-  for (const def of toolsFor(o.where)) {
+  const server = new McpServer({ name: "figala", version: o.version }, { instructions: o.agency ? `${INSTRUCTIONS} ${AGENCY_INSTRUCTIONS}` : INSTRUCTIONS });
+  for (const def of toolsFor(o.where, { agency: o.agency })) {
     const handler = o.handlers[def.name];
     if (!handler) continue;
     server.registerTool(def.name, {
@@ -46,7 +49,7 @@ export function buildServer(o: BuildOptions): McpServer {
       description: def.description,
       inputSchema: def.input,
       annotations: { title: def.title, readOnlyHint: def.readOnly, ...(def.readOnly ? {} : { destructiveHint: !!def.destructive }),
-        ...(def.idempotent ? { idempotentHint: true } : {}), openWorldHint: false },
+        ...(def.idempotent ? { idempotentHint: true } : {}), openWorldHint: !!def.openWorld },
       ...(def.human ? { _meta: { "anthropic/requiresUserInteraction": true } } : {}),
       ...(o.authInfo ? { scopeChallenge: requireScopes(def.scope) } : {}),
     }, (async (args: Record<string, unknown>, ctx: any): Promise<CallToolResult | InputRequiredResult> => {

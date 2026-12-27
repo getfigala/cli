@@ -9,14 +9,19 @@
 //   figala domains remove <hostname|id>            asks first (30 days of quarantine; the records to remove come back)
 import type { Api } from "../api.ts";
 import { type Ctx, confirm, serviceTarget } from "../context.ts";
+import { type Connect, connectInfo, dnsFields, dnsStep, withHosts } from "../dns-help.ts";
 import { CliError, EXIT, table, UsageError } from "../output.ts";
 
 export interface DomainFlags { project?: string | undefined; service?: string | undefined; apexMode?: string | undefined; migration: boolean; yes: boolean }
-type Rec = { type: string; name: string; value: string; purpose: string; phase: number; note?: string };
+type Rec = { type: string; name: string; host?: string; value: string; purpose: string; phase: number; note?: string };
 type Domain = { id: string; hostname: string; service_id: string; status: string; reason_text: string | null; records: Rec[]; warnings: string[]; ssl_status: string | null;
-  last_checked_at: string | null };
+  last_checked_at: string | null; dns_zone?: string | null };
 
-const recordsText = (rs: Rec[]) => rs.length ? table(rs.map((r) => ({ ...r, note: r.note ?? "" })), ["type", "name", "value", "purpose"]) : "";
+// `host` is the name relative to the zone, the way DNS panels ask for it; older API versions do not send it.
+const recordsText = (rs: Rec[]) => rs.length ? table(rs.map((r) => ({ ...r, note: r.note ?? "" })), [...(rs.every((r) => r.host) ? ["type", "host"] : ["type", "name"]), "value", "purpose"]) : "";
+const setRecords = (d: Domain) => d.status === "pending_dns" || d.status === "failed";
+
+const noteLines = (c: Connect | null, rs: Rec[]) => dnsFields(c, rs).dns_notes?.map((n) => `\nnote: ${n}`).join("") ?? "";
 
 async function projectDomains(api: Api, services: Array<{ id: string; name: string }>) {
   const all: Array<Domain & { service: string }> = [];
@@ -30,9 +35,9 @@ async function findDomain(api: Api, services: Array<{ id: string; name: string }
   return d;
 }
 
-function nextFor(d: Domain) {
+function nextFor(d: Domain, c: Connect | null = null) {
   if (d.status === "active") return null;
-  if (d.status === "pending_dns" || d.status === "pending_verification") return `Set the records at the DNS provider of ${d.hostname}, then run \`figala domains verify ${d.hostname}\`; the platform also checks on its own.`;
+  if (d.status === "pending_dns" || d.status === "pending_verification") return `${dnsStep(c)} Then run \`figala domains verify ${d.hostname}\`; the platform also checks on its own.`;
   if (d.status === "failed") return `${d.reason_text ?? "The domain failed."} Fix the records, then \`figala domains verify ${d.hostname}\`.`;
   return `The certificate is on its way; check with \`figala domains status ${d.hostname}\`.`;
 }
@@ -50,9 +55,11 @@ export async function domains(ctx: Ctx, sub: string | undefined, args: string[],
       if (!hostname) throw new UsageError("usage: figala domains add <hostname> [--apex-mode cloudflare|redirect|serve] [--migration]");
       const d = (await api.request<Domain>("POST", `/v1/services/${svc.id}/domains`, { body: { hostname, ...(flags.migration ? { migration: true } : {}),
         ...(flags.apexMode ? { apex_mode: flags.apexMode } : {}) } })).data;
-      const next = nextFor(d);
-      ctx.out.result({ ...d, ...(next ? { next_step: next } : {}) },
-        `${d.hostname} added to ${svc.name}. Set these records at the DNS provider:\n${recordsText(d.records)}${d.warnings.length ? `\n${d.warnings.map((w) => `warning: ${w}`).join("\n")}` : ""}${next ? `\n${next}` : ""}`);
+      const c = await connectInfo(api, `/v1/domains/${d.id}`);
+      d.records = withHosts(d.records, c);
+      const next = nextFor(d, c);
+      ctx.out.result({ ...d, ...dnsFields(c, d.records), ...(next ? { next_step: next } : {}) },
+        `${d.hostname} added to ${svc.name}. The records${c?.zone ?? d.dns_zone ? ` in the ${c?.zone ?? d.dns_zone} zone` : ""}:\n${recordsText(d.records)}${noteLines(c, d.records)}${d.warnings.length ? `\n${d.warnings.map((w) => `warning: ${w}`).join("\n")}` : ""}${next ? `\n${next}` : ""}`);
       return EXIT.ok;
     }
     case "status": case "verify": {
@@ -70,9 +77,11 @@ export async function domains(ctx: Ctx, sub: string | undefined, args: string[],
           if (d.last_checked_at !== before || d.status === "active") break;
         }
       }
-      const next = nextFor(d);
-      ctx.out.result({ ...d, ...(next ? { next_step: next } : {}) },
-        `${d.hostname}: ${d.status}${d.reason_text ? ` (${d.reason_text})` : ""}${d.status !== "active" && d.records.length ? `\n${recordsText(d.records)}` : ""}${next ? `\n${next}` : ""}`);
+      const c = setRecords(d) ? await connectInfo(api, `/v1/domains/${d.id}`) : null;
+      d.records = withHosts(d.records, c);
+      const next = nextFor(d, c);
+      ctx.out.result({ ...d, ...dnsFields(c, d.records), ...(next ? { next_step: next } : {}) },
+        `${d.hostname}: ${d.status}${d.reason_text ? ` (${d.reason_text})` : ""}${d.status !== "active" && d.records.length ? `\n${recordsText(d.records)}${noteLines(c, d.records)}` : ""}${next ? `\n${next}` : ""}`);
       return EXIT.ok;
     }
     case "mode": {
