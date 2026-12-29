@@ -45,6 +45,8 @@ export interface Out {
   json: boolean;
   /** The command's result: JSON on stdout, or the text for people. */
   result(data: unknown, text?: string): void;
+  /** A document that is meant to be redirected into a file: the text itself on stdout, for agents too. */
+  text(text: string): void;
   /** A progress or info line for people (stderr), never part of the data. */
   info(message: string): void;
   warn(message: string): void;
@@ -59,6 +61,7 @@ export function makeOut(o: { json: boolean; stdout?: (s: string) => void; stderr
       if (o.json) so(`${JSON.stringify(data)}\n`);
       else so(`${text ?? JSON.stringify(data, null, 2)}\n`);
     },
+    text(text) { so(`${text}\n`); },
     info(message) { se(`${message}\n`); },
     warn(message) { se(`warning: ${message}\n`); },
   };

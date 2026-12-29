@@ -1,6 +1,6 @@
 // The commands of the second part against a fake API: variables (secrets from stdin, never echoed), redeploy, rollback and
 // the confirmation of destructive steps, jobs with their log, domains, databases, git, templates, previews, export, mail.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { parseDotenv } from "../src/commands/env.ts";
@@ -353,6 +353,69 @@ describe("git, templates, previews, export, mail", () => {
     expect(api.calls.at(-1)!.body).toEqual({ project_id: "prj_9" });
     expect(r.out.deployments).toEqual([{ deployment_id: "dep_1", service_id: "svc_1" }]);
     expect(r.out.next_step).toMatch(/figala status/);
+  });
+
+  // Our template pages give this command to people without a project (found 12-29: it stopped with project.unknown).
+  const LIST = { "GET /v1/templates": () => json({ data: [{ id: "umami", deploy: "direct" }, { id: "nextjs", deploy: "repository" }] }) };
+  const none = (extra: Record<string, Handler> = {}) => fakeApi({ "GET /v1/projects": () => json({ data: [], next_cursor: null }), "GET /v1/me": () => json({ data: { organization: { id: "org_1", plan_kind: "per_project" } } }), ...LIST,
+    "POST /v1/projects": (c) => json({ data: { id: "prj_n", slug: (c.body as { slug: string }).slug, name: "x", plan: "free" } }, 201),
+    "POST /v1/templates/umami/deploy": () => json({ data: { template: "umami", mode: "direct", deployments: [{ deployment_id: "dep_1", service_id: "svc_1" }] } }, 202), ...extra });
+  const LINK = () => join(f.dir, ".figala", "project.json");
+
+  it("templates deploy in an empty folder: creates the project, links the folder, deploys", async () => {
+    for (const n of readdirSync(f.dir)) rmSync(join(f.dir, n), { recursive: true });
+    const api = none();
+    const r = await run(["templates", "deploy", "umami"], api);
+    expect(r.code).toBe(0);
+    expect(api.of("POST", "/v1/projects")[0]!.body).toEqual({ name: "umami", slug: "umami", plan: "free" });
+    expect(api.calls.at(-1)!.body).toEqual({ project_id: "prj_n" });
+    expect(r.out).toMatchObject({ created_project: { id: "prj_n", slug: "umami" }, next_step: expect.stringContaining("`figala status`") });
+    expect(JSON.parse(readFileSync(LINK(), "utf8")).project_id).toBe("prj_n");
+  });
+
+  it("templates deploy: a taken name gets a suffix and never lands in an existing project of that name", async () => {
+    rmSync(join(f.dir, "figala.toml"));
+    const api = none({ "GET /v1/projects": () => json({ data: [{ id: "prj_old", slug: "umami", name: "umami", plan: "pro" }], next_cursor: null }),
+      "POST /v1/projects": (c) => (c.body as { slug: string }).slug === "umami" ? json({ error: { code: "project.name_taken", message: "umami is taken" } }, 409)
+        : json({ data: { id: "prj_n", slug: (c.body as { slug: string }).slug, plan: "free" } }, 201) });
+    const r = await run(["templates", "deploy", "umami"], api);
+    expect(r.code).toBe(0);
+    expect(r.out.created_project.slug).toMatch(/^umami-[a-z0-9]{4}$/);
+    expect(api.calls.at(-1)!.body).toEqual({ project_id: "prj_n" });
+  });
+
+  it("templates deploy in a folder with code: the folder is not linked, the next step names the project", async () => {
+    rmSync(join(f.dir, "figala.toml"));
+    const r = await run(["templates", "deploy", "umami"], none());
+    expect(r.code).toBe(0);
+    expect(existsSync(LINK())).toBe(false);
+    expect(r.out.next_step).toContain("`figala status --project umami`");
+  });
+
+  it("templates deploy --project with a new name creates it; a taken given name is an error, not a suffix", async () => {
+    const api = none();
+    expect((await run(["templates", "deploy", "umami", "--project", "stats"], api)).out.created_project.slug).toBe("stats");
+    const taken = none({ "POST /v1/projects": () => json({ error: { code: "project.name_taken", message: "stats is taken" } }, 409) });
+    const r = await run(["templates", "deploy", "umami", "--project", "stats"], taken);
+    expect(r.code).toBe(1);
+    expect(taken.of("POST", "/v1/projects")).toHaveLength(1);
+  });
+
+  it("templates deploy: nothing is created for an unknown template or a repository template without --repo", async () => {
+    rmSync(join(f.dir, "figala.toml"));
+    const api = none();
+    expect((await run(["templates", "deploy", "nope"], api)).out.error).toMatchObject({ code: "template.not_found" });
+    const r = await run(["templates", "deploy", "nextjs"], api);
+    expect(r.code).toBe(2);
+    expect(r.out.error.next_step).toContain("--repo <name>");
+    expect(api.of("POST", "/v1/projects")).toHaveLength(0);
+  });
+
+  it("templates deploy that needs a paid plan: the error keeps the checkout link and names the new project", async () => {
+    rmSync(join(f.dir, "figala.toml"));
+    const r = await run(["templates", "deploy", "umami"], none({ "POST /v1/templates/umami/deploy": () => json({ error: { code: "payment_required", message: "Needs the Business plan", checkout_url: "https://figala.dev/x" } }, 402) }));
+    expect(r.code).not.toBe(0);
+    expect(r.out.error).toMatchObject({ checkout_url: "https://figala.dev/x", created_project: { slug: "umami" }, next_step: "Then run `figala templates deploy umami --project umami` again." });
   });
 
   it("previews: by PR number; the password only from stdin", async () => {

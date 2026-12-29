@@ -66,12 +66,15 @@ export async function transferCmd(ctx: Ctx, args: string[], flags: P & { note?: 
 
 // --- config -------------------------------------------------------------------------------------------------------
 
-export async function configCmd(ctx: Ctx, args: string[], flags: P & { dryRun: boolean }): Promise<number> {
+export async function configCmd(ctx: Ctx, args: string[], flags: P & { dryRun: boolean; json: boolean }): Promise<number> {
   const [sub = "show", file] = args;
   const { api, project } = await currentProject(ctx, await signedIn(ctx), flags.project);
   if (sub === "show") {
     const c = (await api.request<{ toml: string; applied_at: string | null; source: string | null; error: unknown }>("GET", `/v1/projects/${project.id}/config`)).data;
-    ctx.out.result({ project: project.slug, ...c }, c.toml.trimEnd());
+    // `figala config show > figala.toml` is what we tell everybody to run: under an agent the default JSON would land in the
+    // file, and the next deploy would refuse it (found 12-29). JSON only when it is asked for.
+    if (flags.json || ctx.env.FIGALA_OUTPUT === "json") ctx.out.result({ project: project.slug, ...c });
+    else ctx.out.text(c.toml.trimEnd());
     return EXIT.ok;
   }
   if (sub === "apply") {

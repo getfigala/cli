@@ -66,6 +66,9 @@ describe("the settings of a project from the CLI", () => {
   it("config shows the toml, applies a file, and a dry run changes nothing", async () => {
     const a = api(), f = folders();
     expect((await run(["config", "--project", "my-app"], a)).out.toml).toContain("my-app");
+    // Redirected into figala.toml under an agent: the file holds TOML, not the JSON the other commands print there.
+    const asAgent = await runIn(f, ["config", "show", "--project", "my-app"], a, { ...TOKEN, CLAUDECODE: "1" });
+    expect(asAgent.stdout).toMatch(/^project = "my-app"/);
     expect((await run(["config", "apply", "--project", "my-app"], a, undefined, f)).out.error.code).toBe("config.file_missing");
     writeFileSync(join(f.dir, "live.toml"), "project = \"my-app\"\n");
     const d = await run(["config", "apply", "live.toml", "--dry-run", "--project", "my-app"], a, undefined, f);

@@ -264,7 +264,7 @@ const COMMANDS: Record<string, Command> = {
     },
   },
   templates: {
-    summary: "Templates: list, or deploy one (direct templates at once; repository templates as a new GitHub repository)",
+    summary: "Templates: list, or deploy one (direct templates at once; repository templates as a new GitHub repository); without a project it creates one",
     usage: "figala templates [list | deploy <id> [--repo <name> [--owner <account>] [--public]]]",
     options: { project: TARGET.project!, repo: { type: "string", desc: "deploy, repository templates: the new repository's name" }, owner: { type: "string", desc: "deploy: the GitHub account" },
       public: { type: "boolean", desc: "deploy: a public repository (default private)" }, "service-name": { type: "string", desc: "deploy: the service name (default web)" } },
@@ -337,7 +337,7 @@ const COMMANDS: Record<string, Command> = {
     summary: "The project's live settings as figala.toml, or change them from a file (secret values are never in it)",
     usage: "figala config [show | apply [<file>] [--dry-run]] [--project <p>]",
     options: { project: TARGET.project!, "dry-run": { type: "boolean", desc: "apply: only say what would change" } },
-    run: (ctx, v, a) => configCmd(ctx, a, { project: str(v.project), dryRun: !!v["dry-run"] }),
+    run: (ctx, v, a) => configCmd(ctx, a, { project: str(v.project), dryRun: !!v["dry-run"], json: !!v.json }),
   },
   transfer: {
     summary: "Hand the project over to another organization or person (asks first): they get an email, and after they accept it is theirs, without downtime",
