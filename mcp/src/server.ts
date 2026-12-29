@@ -48,7 +48,7 @@ export function buildServer(o: BuildOptions): McpServer {
       title: def.title,
       description: def.description,
       inputSchema: def.input,
-      annotations: { title: def.title, readOnlyHint: def.readOnly, ...(def.readOnly ? {} : { destructiveHint: !!def.destructive }),
+      annotations: { title: def.title, readOnlyHint: def.readOnly, ...(def.readOnly ? {} : { destructiveHint: !!def.destructive || !!def.overwrites }),
         ...(def.idempotent ? { idempotentHint: true } : {}), openWorldHint: !!def.openWorld },
       ...(def.human ? { _meta: { "anthropic/requiresUserInteraction": true } } : {}),
       ...(o.authInfo ? { scopeChallenge: requireScopes(def.scope) } : {}),

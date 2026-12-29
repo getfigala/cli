@@ -120,6 +120,30 @@ describe("deploy before sign-in (sandbox)", () => {
     expect(r.out.error).toMatchObject({ code: "image.not_found", image: "docker.io/x/none:1" });
   });
 
+  it("a wrong folder stops before anything is created: the home folder, a folder above it, an empty one, a missing one", async () => {
+    const api = fakeApi(sandboxRoutes()), home = process.env.HOME, empty = join(dir, "empty");
+    mkdirSync(empty);
+    try {
+      process.env.HOME = dir;
+      const r = await run(["deploy", "--json"], api);
+      expect(r.code).toBe(2);
+      expect(r.out.error).toMatchObject({ code: "deploy.home_folder", exit_code: 2 });
+      expect(r.out.error.next_step).toMatch(/app's folder first.*figala\.dev\/templates/);
+      process.env.HOME = join(dir, "dist");
+      expect((await run(["deploy", "--json"], api)).out.error.code).toBe("deploy.home_folder");
+    } finally { process.env.HOME = home; }
+    expect((await run(["deploy", empty, "--json"], api)).out.error.code).toBe("deploy.empty_folder");
+    expect((await run(["deploy", join(dir, "missing"), "--json"], api)).out.error.code).toBe("deploy.not_a_folder");
+    expect(api.calls).toHaveLength(0);
+    expect(existsSync(join(dir, ".figala"))).toBe(false);
+  });
+
+  it("tells a person that the app is not in an account yet, and how to keep it", async () => {
+    const r = await run(["deploy"], fakeApi(sandboxRoutes()), { FIGALA_OUTPUT: "text" });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toMatch(/^Live: https:\/\/quiet-fox-1234\.figala\.app\nIt is not in an account yet: .* run: figala claim$/m);
+  });
+
   it("reuses the folder's sandbox on the next deploy", async () => {
     const api = fakeApi(sandboxRoutes());
     await run(["deploy", "--json"], api);

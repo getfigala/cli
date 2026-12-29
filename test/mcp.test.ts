@@ -250,7 +250,13 @@ describe("local MCP", () => {
       }));
       const { c, ready } = connect(api, TOKEN);
       await ready;
-      const r = await call(c, "create_project", { name: "Shop", ...(given ? { plan: given } : {}) });
+      if (given === "pro") {
+        // A Pro projekt a következő számlára kerülhet: megerősítés nélkül nem jön létre semmi.
+        const elso = await call(c, "create_project", { name: "Shop", plan: given });
+        expect(elso.body).toMatchObject({ needs_confirmation: true, will: { slug: "shop", plan: "pro" } });
+        expect(api.of("POST", "/v1/projects")).toHaveLength(0);
+      }
+      const r = await call(c, "create_project", { name: "Shop", ...(given ? { plan: given, confirm: true } : {}) });
       expect(r.error, kind).toBe(false);
       expect(api.of("POST", "/v1/projects")[0]!.body, kind).toMatchObject({ name: "Shop", slug: "shop", plan: want });
     }

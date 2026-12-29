@@ -17,7 +17,7 @@ import { removeSandbox, writeLink, writeSandbox } from "../config.ts";
 import { type Ctx, defaultPlan, locateProject, overview, pickEnvironment, pickService, readToml, tomlProject } from "../context.ts";
 import { suggestProjectName } from "../detect.ts";
 import { agentName, CliError, EXIT } from "../output.ts";
-import { packFolder } from "../pack.ts";
+import { checkFolder, packFolder } from "../pack.ts";
 
 export interface DeployFlags { dir?: string | undefined; project?: string | undefined; service?: string | undefined; plan?: string | undefined; env?: string | undefined; wait: boolean; timeoutSec: number }
 
@@ -52,6 +52,9 @@ function tomlImage(dir: string, service: string, sandbox: boolean): string | nul
   return typeof image === "string" ? image : null;
 }
 
+/** Does any service of the folder's figala.toml run a ready image? Then the folder may hold nothing else, and is not uploaded. */
+const runsReadyImage = (dir: string) => Object.values((readToml(dir) as { services?: Record<string, { image?: unknown }> } | null)?.services ?? {}).some((s) => typeof s?.image === "string");
+
 /** Runs the service: the ready image of figala.toml (deployed by the config, or again on request), or the uploaded folder. */
 async function run(ctx: Ctx, api: Api, dir: string, svc: { id: string; name: string }, config: Applied | null, sandbox = false): Promise<Run> {
   const image = config ? tomlImage(dir, svc.name, sandbox) : null;
@@ -85,7 +88,10 @@ export async function finish(ctx: Ctx, api: Api, r: { build_id: string | null; d
   }
   const d = await waitDeployment(ctx, api, r.deployment_id, flags.timeoutSec);
   if (d.status === "live") {
-    ctx.out.result({ status: "live", ...r, ...extra }, `Live: ${extra.url ?? ""}`.trim());
+    const sandbox = extra.sandbox as { claimed: boolean; expires_at?: string } | undefined;
+    // For people the text has to say it too: without the claim nobody can open the address, and the app is deleted.
+    ctx.out.result({ status: "live", ...r, ...extra }, [`Live: ${extra.url ?? ""}`.trim(),
+      ...(sandbox?.claimed === false ? [`It is not in an account yet: nobody can open it, and it is deleted ${sandbox.expires_at ? `at ${sandbox.expires_at}` : "within the hour"}. To keep it, run: figala claim`] : [])].join("\n"));
     return EXIT.ok;
   }
   if (d.timed_out) {
@@ -123,6 +129,7 @@ async function deployAsSandbox(ctx: Ctx, dir: string, flags: Omit<DeployFlags, "
       url: created.url, expires_at: created.expires_at, api: ctx.apiBase };
     writeSandbox(ctx.root, s);
     ctx.out.info(`not signed in: deploying without an account (it lives until ${s.expires_at}; only the person who claims it can see it)`);
+    if (ctx.interactive) ctx.out.info("Have an account? Stop with Ctrl+C, run `figala login`, then deploy again: the app goes straight into it.");
     api = new Api({ base: ctx.apiBase, auth: { kind: "sandbox", bearer: s.token }, userAgent: ctx.userAgent, fetch: ctx.fetch });
   }
   // figala.toml applies here too (database, variables, Dockerfile, health): the sandbox token may write its own project.
@@ -149,6 +156,8 @@ export async function deploy(ctx: Ctx, flags: DeployFlags) {
 /** Pack, upload, build and queue the deployment; returns without waiting (the MCP deploy tool polls separately). */
 export async function startDeploy(ctx: Ctx, flags: Omit<DeployFlags, "wait" | "timeoutSec">): Promise<Started> {
   const dir = flags.dir ? resolve(flags.dir) : ctx.root;
+  // Before anything is created: a wrong folder must not leave an empty project or deployment behind.
+  if (!runsReadyImage(dir)) checkFolder(dir);
   const signed = await ctx.api();
   if (signed.auth.kind === "sandbox") return deployWithSandboxToken(ctx, signed, dir, flags);
   if (signed.auth.kind === "none") return deployAsSandbox(ctx, dir, flags);

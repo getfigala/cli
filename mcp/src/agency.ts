@@ -63,7 +63,7 @@ export const AGENCY_TOOLS: ToolDef[] = [
       kind: z.enum(SIGN_KINDS).optional(), status: z.enum(["draft", "sent", "viewed", "signed", "accepted", "declined", "expired", "void", "open"]).optional().describe("open: waiting for a signature"),
       templates: z.boolean().optional().describe("true: the templates instead of the documents"), response_format: format,
     }) }),
-  t({ name: "manage_client", title: "Create or change a client", scope: "deploy", readOnly: false,
+  t({ name: "manage_client", title: "Create or change a client", scope: "deploy", readOnly: false, overwrites: true,
     description: "create a client (name is enough), update its data, stage, value or next step, add an internal note, make a new link for its client room (the old one stops working at once), delete it (restorable for 30 days) or restore it. Nothing here writes to the client.",
     input: z.object({
       action: z.enum(["create", "update", "note", "new_room_link", "delete", "restore"]),
@@ -78,7 +78,7 @@ export const AGENCY_TOOLS: ToolDef[] = [
     }),
     confirm: (a) => (a.action === "delete" ? `Delete the client ${a.client}? Its room closes at once; it can be restored for 30 days.`
       : a.action === "new_room_link" ? `Make a new room link for ${a.client}? The link the client has now stops working.` : null) }),
-  t({ name: "manage_client_project", title: "Create or assign a client project", scope: "deploy", readOnly: false,
+  t({ name: "manage_client_project", title: "Create or assign a client project", scope: "deploy", readOnly: false, overwrites: true,
     description: "create a new project for a client (then deploy into it with its slug), assign an existing project to a client, update its phase or deadline, or unassign it (the project itself stays). Before the launch a project lives in the agency's organization. in_client_organization: true creates it in the organization of a connected client: on the free plan, or in the shared allowance of a Business organization (admin scope).",
     input: z.object({
       action: z.enum(["create", "assign", "update", "unassign"]), client: client.optional().describe("create, assign: the client's name, email or id"), project,
@@ -87,7 +87,7 @@ export const AGENCY_TOOLS: ToolDef[] = [
       phase: z.enum(["building", "review", "approved"]).optional().describe("update: launching and live come from the launch itself"), due_on: day("The deadline"),
       in_client_organization: z.boolean().optional(),
     }) }),
-  t({ name: "share_version", title: "Share or present a version", scope: "deploy", readOnly: false,
+  t({ name: "share_version", title: "Share or present a version", scope: "deploy", readOnly: false, overwrites: true,
     description: "share: name what is live now as a version; the client sees it in the client room, can comment on it, approve it or ask for changes. The result has room_url for the user to pass on; no email goes out. present: put an earlier version live again, without a build (migration_between: true means the database has changed since and does not go back).",
     input: z.object({
       action: z.enum(["share", "present"]).default("share"), project,
@@ -102,7 +102,7 @@ export const AGENCY_TOOLS: ToolDef[] = [
       project, body: z.string().min(1).max(4000).optional().describe("add: the text"), reply_to: z.string().optional().describe("add: the id of the comment it answers"),
       page_path: z.string().max(500).optional().describe("add: the page it is about, starting with /"), version: z.string().optional().describe("add: the version's number or id"),
     }) }),
-  t({ name: "manage_task", title: "Tasks and client requests", scope: "deploy", readOnly: false,
+  t({ name: "manage_task", title: "Tasks and client requests", scope: "deploy", readOnly: false, overwrites: true,
     description: "create, update or delete a task, or answer a client's request (update with status and reply: the client reads both). agency_overview with view tasks lists them with their ids.",
     input: z.object({
       action: z.enum(["create", "update", "delete"]), task: z.string().optional().describe("update, delete: the task's id"),
@@ -112,7 +112,7 @@ export const AGENCY_TOOLS: ToolDef[] = [
       client_visible: z.boolean().optional().describe("The client sees the task in the room; a request is always visible"), due_on: day("The deadline"),
     }),
     confirm: (a) => (a.action === "delete" ? "Delete this task permanently?" : null) }),
-  t({ name: "manage_document", title: "Write a document or a template", scope: "deploy", readOnly: false,
+  t({ name: "manage_document", title: "Write a document or a template", scope: "deploy", readOnly: false, overwrites: true,
     description: "create a draft from a template (list_documents with templates: true) or from your own Markdown, update a draft, duplicate a document, delete a draft; save_template, update_template and delete_template for the agency's own templates. The text is Markdown with variables such as {{client.legal_name}}, {{agency.name}} and {{price.monthly}}. The result's preview says what is missing. Nothing is sent: that is send_document. After sending, a document's text cannot change.",
     input: z.object({
       action: z.enum(["create", "update", "duplicate", "delete", "save_template", "update_template", "delete_template"]),
@@ -126,27 +126,27 @@ export const AGENCY_TOOLS: ToolDef[] = [
       agency_signs: z.boolean().optional().describe("The agency signs too (default: on a contract)"), signers,
     }),
     confirm: (a) => (a.action === "delete" ? `Delete the document ${a.document} permanently?` : a.action === "delete_template" ? `Delete the template ${a.template} permanently?` : null) }),
-  t({ name: "send_document", title: "Send a document for signature", scope: "deploy", readOnly: false, openWorld: true,
+  t({ name: "send_document", title: "Send a document for signature", scope: "deploy", readOnly: false, overwrites: true, openWorld: true,
     description: "send a draft to the client for signature or acceptance (the text freezes), remind those who have not signed yet, or void a sent document that nobody has finished. It goes out by email from Figala in the agency's name; link_only: true makes only the link. Call it first without confirm, show the user the recipients and the title, then call again with confirm: true. If the agency signs too, the user signs in the dashboard after the client.",
     input: z.object({
       action: z.enum(["send", "remind", "void"]).default("send"), document, signers, message: text(1000, "A short message in the email"),
       link_only: z.boolean().optional().describe("send: no email, only the link for the user to pass on"), confirm,
     }) }),
-  t({ name: "launch_project", title: "Hand a project over to the client", scope: "admin", readOnly: false, openWorld: true,
+  t({ name: "launch_project", title: "Hand a project over to the client", scope: "admin", readOnly: false, overwrites: true, openWorld: true,
     description: "send the client the invitation to take over the finished project: the client opens it, chooses or creates a Figala organization, orders the Pro plan (a Business organization uses its shared allowance), and the project moves there with everything running. The agency keeps working on it and gets its share of the plan. Call it first without confirm: the result shows the recipient and what is still open on the checklist. cancel takes back an open invitation.",
     input: z.object({
       action: z.enum(["send", "cancel"]).default("send"), project, email: z.string().max(254).optional().describe("Who takes it over; default: the client's address"),
       message: text(1000, "A short message in the email and on the page"),
       link_only: z.boolean().optional().describe("No email, only the link for the user to pass on"), confirm,
     }) }),
-  t({ name: "manage_report", title: "Monthly client reports", scope: "deploy", readOnly: false, openWorld: true,
+  t({ name: "manage_report", title: "Monthly client reports", scope: "deploy", readOnly: false, overwrites: true, openWorld: true,
     description: "create the monthly report of a project from measured data (deployments, uptime, requests, backups; what was not measured is listed as missing), update its note or status, or send it to the client by email. Call send first without confirm, then with confirm: true. agency_overview with view reports lists them.",
     input: z.object({
       action: z.enum(["create", "update", "send"]), report: z.string().optional().describe("update, send: the report's id; or pass project and month"), project,
       month: z.string().regex(/^\d{4}-\d{2}$/).optional().describe("The month (YYYY-MM)"), note: text(1000, "The agency's sentence at the top of the report"),
       status: z.enum(["draft", "approved", "skipped"]).optional().describe("approved: checked, ready to send; skipped: it does not go out"), confirm,
     }) }),
-  t({ name: "manage_form", title: "Lead forms", scope: "deploy", readOnly: false,
+  t({ name: "manage_form", title: "Lead forms", scope: "deploy", readOnly: false, overwrites: true,
     description: "create, update or delete a lead form: a ready page (url) and an HTML snippet (html) for any website. What visitors send becomes a client in the stage new. agency_overview with view forms lists them.",
     input: z.object({
       action: z.enum(["create", "update", "delete"]), form: z.string().optional().describe("update, delete: its name or id"), name: z.string().min(1).max(80).optional().describe("For the agency; visitors do not see it"),

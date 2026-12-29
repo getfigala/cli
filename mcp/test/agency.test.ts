@@ -25,6 +25,8 @@ describe("the agency tools", () => {
       if (t.readOnly) expect(t.scope, t.name).toBe("read");
       if (t.destructive) expect(t.human, t.name).toBe(true);
     }
+    // Ami töröl vagy felülír, azon ott a destructiveHint (a Claude könyvtárának szabálya); a hozzászólás csak hozzáad és lezár.
+    expect(AGENCY_TOOLS.filter((t) => !t.readOnly && !t.overwrites && !t.destructive).map((t) => t.name)).toEqual(["manage_comment"]);
     expect(AGENCY_TOOLS.filter((t) => t.scope === "admin").map((t) => t.name).sort()).toEqual(["launch_project", "manage_agency"]);
   });
 

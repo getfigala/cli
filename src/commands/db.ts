@@ -14,6 +14,9 @@
 //   figala db ca [name] [--out file]                   the cluster's CA for verify-full
 //   figala db pool on|off [name]
 //   figala db public on|off [name] [--allow <cidr> …]
+//   figala db share [name] --with <project> [--name n]  another project of the organization reads it (paid projects, read only)
+//   figala db shares                                   who reads this project's databases, and which ones this project reads
+//   figala db unshare [name] --with <project>          asks first; closes the access and removes the variable
 //   figala db delete <name>                            asks first; permanent
 //   figala db connect [name] [--port n]                a local port tunnelled to the database (until Ctrl-C); for an agent the
 //                                                      password is printed only with --show-password
@@ -25,11 +28,12 @@ import { resolve } from "node:path";
 import type { Api } from "../api.ts";
 import { type Ctx, confirm, pickEnvironment, projectTarget, signedIn } from "../context.ts";
 import { CliError, EXIT, table, UsageError } from "../output.ts";
+import { findShare, type Share } from "../shares.ts";
 import { listen } from "../tunnel.ts";
 
 export interface DbFlags { project?: string | undefined; service?: string | undefined; env?: string | undefined; name?: string | undefined; engine?: string | undefined;
   version?: string | undefined; extension: string[]; param: string[]; limit?: number | undefined; write: boolean; restore?: string | undefined; to?: string | undefined; backup?: string | undefined; out?: string | undefined;
-  allow: string[]; wait: boolean; timeoutSec: number; yes: boolean; port?: number | undefined; showPassword?: boolean }
+  allow: string[]; with?: string | undefined; wait: boolean; timeoutSec: number; yes: boolean; port?: number | undefined; showPassword?: boolean }
 type Db = { id: string; name: string; engine: string; version: number; status: string; status_reason: string | null; storage_gb: number; reference: string;
   internal_host: string; port: number; backup: Record<string, unknown> | null; pool: { enabled: boolean } | null; public_access: { enabled: boolean; host: string | null } | null };
 
@@ -64,6 +68,9 @@ async function waitReady(ctx: Ctx, api: Api, id: string, timeoutSec: number) {
 
 const view = (d: Db) => ({ id: d.id, name: d.name, engine: d.engine, version: d.version, status: d.status, storage_gb: d.storage_gb, reference: d.reference,
   pool: d.pool?.enabled ?? null, public: d.public_access?.enabled ?? null });
+
+/** What the reader does once the share is ready. */
+export const shareNext = (s: Share) => `${s.variable ? `${s.project.slug} has it in ${s.variable}` : `${s.project.slug} reads it from ${s.reference} (set a variable to that)`}; redeploy it: figala redeploy --project ${s.project.slug}.`;
 
 type Cred = { user: string; password: string; database: string };
 
@@ -227,6 +234,41 @@ export async function db(ctx: Ctx, sub: string | undefined, args: string[], flag
       ctx.out.result({ ...r.data, ...(next ? { next_step: next } : {}) }, `${d.name}: ${sub === "pool" ? "connection pooler" : "public access"} ${state}.${next ? `\n${next}` : ""}`);
       return EXIT.ok;
     }
+    case "share": {
+      if (!flags.with) throw new UsageError("usage: figala db share [name] --with <project> [--name <name there>]");
+      const { api, db: d } = await pick(ctx, flags, args[0]);
+      let s = (await api.request<Share>("POST", `/v1/databases/${d.id}/shares`, { body: { project: flags.with, ...(flags.name ? { name: flags.name } : {}) } })).data;
+      if (flags.wait) {
+        const until = Date.now() + flags.timeoutSec * 1000;
+        ctx.out.info(`share with ${s.project.slug}: ${s.status}`);
+        while (s.status === "creating" && Date.now() < until) { await ctx.sleep(3000); s = (await api.request<Share>("GET", `/v1/databases/${d.id}/shares/${s.id}`)).data; }
+        if (s.status === "ended") throw new CliError("the share ended before it was ready", EXIT.error, { code: "database.not_found", next_step: "See who reads it: figala db shares." });
+      }
+      const next = s.status === "ready" ? shareNext(s) : `It is being prepared, about a minute (figala db shares). Then: ${shareNext(s)}`;
+      ctx.out.result({ ...s, next_step: next }, `${s.project.slug} reads ${d.name}, read only: ${s.status}.\n${next}`);
+      return EXIT.ok;
+    }
+    case "shares": {
+      const { api, env, dbs } = await envDatabases(ctx, flags);
+      const project = (await projectTarget(ctx, flags)).project;
+      const readers = (await Promise.all(dbs.filter((d) => d.engine === "postgres").map(async (d) => (await api.request<Share[]>("GET", `/v1/databases/${d.id}/shares`)).data ?? []))).flat();
+      const reads = (await api.request<Share[]>("GET", `/v1/projects/${project.id}/shared-databases`)).data ?? [];
+      ctx.out.result({ project: project.slug, environment: env.name, shared_with: readers, reads },
+        [readers.length ? `Projects that read a database of ${project.slug}:\n${table(readers.map((s) => ({ database: s.database.name, project: s.project.slug, variable: s.variable ?? s.reference, status: s.status })), ["database", "project", "variable", "status"])}` : `No other project reads a database of ${project.slug}. Share one: figala db share --with <project>`,
+          reads.length ? `Databases ${project.slug} reads:\n${table(reads.map((s) => ({ project: s.database.project.slug, database: s.database.name, variable: s.variable ?? s.reference, status: s.status })), ["project", "database", "variable", "status"])}` : ""].filter(Boolean).join("\n\n"));
+      return EXIT.ok;
+    }
+    case "unshare": {
+      const reader = flags.with;
+      if (!reader) throw new UsageError("usage: figala db unshare [name] --with <project>");
+      const { api, db: d } = await pick(ctx, flags, args[0]);
+      const s = await findShare(api, d.id, reader);
+      await confirm(ctx, { yes: flags.yes, action: `stop ${s.project.slug} from reading ${d.name}`, name: s.project.slug });
+      const r = await api.request<Share>("DELETE", `/v1/databases/${d.id}/shares/${s.id}`);
+      const next = r.body?.requires === "redeploy" ? `${s.variable} is removed from ${s.project.slug}; redeploy it so the app stops using it: figala redeploy --project ${s.project.slug}.` : null;
+      ctx.out.result({ stopped: s.project.slug, database: d.name, id: s.id, ...(next ? { next_step: next } : {}) }, `${s.project.slug} no longer reads ${d.name}: the access closes within a minute, a query already running about two minutes later.${next ? `\n${next}` : ""}`);
+      return EXIT.ok;
+    }
     case "delete": {
       const name = args[0];
       if (!name) throw new UsageError("usage: figala db delete <name>");
@@ -236,6 +278,6 @@ export async function db(ctx: Ctx, sub: string | undefined, args: string[], flag
       ctx.out.result({ deleted: d.name, id: d.id }, `Database ${d.name} deleted.`);
       return EXIT.ok;
     }
-    default: throw new UsageError("usage: figala db [list | create | status | query | connect | shell | backups | restore | restores | swap | cancel | ca | pool | public | delete]");
+    default: throw new UsageError("usage: figala db [list | create | status | query | connect | shell | backups | restore | restores | swap | cancel | ca | pool | public | share | shares | unshare | delete]");
   }
 }

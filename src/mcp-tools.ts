@@ -13,6 +13,7 @@ import { eventGroup, listTransfers, orgId, pickChannel, readNotifications, type 
 import { ComposeError, composeToFigala } from "./compose.ts";
 import { suggestProjectName } from "./detect.ts";
 import { CliError, EXIT } from "./output.ts";
+import { findShare, type Share } from "./shares.ts";
 
 export type A = Record<string, any>;
 
@@ -147,6 +148,11 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
     create_project: h(async (ctx, a) => {
       const slug = a.slug ?? suggestProjectName(a.name);
       if (!slug) throw new CliError("cannot derive a slug from the name", EXIT.usage, { code: "project.invalid_slug", next_step: "Pass slug: 3-24 characters [a-z0-9-]." });
+      // The Pro plan may cost money at once (a live subscription: the next invoice), so the user agrees first.
+      if (a.plan === "pro" && a.confirm !== true) {
+        return { needs_confirmation: true, will: { name: a.name, slug, plan: "pro" },
+          next_step: "Nothing was created. Tell the user: with a live subscription this project is added to the next invoice, prorated; without one it starts on the free plan with a checkout link. If they agree, call again with the same arguments and confirm: true." };
+      }
       const api = await signedIn(ctx);
       const p = (await api.request<A>("POST", "/v1/projects", { body: { name: a.name, slug, plan: a.plan ?? await defaultPlan(api) } })).data;
       return { ...p, ...(p.checkout_url ? { next_step: p.next_step ?? "The project is on the free plan and can deploy now; give the user checkout_url to move it to the requested plan." } : {}) };
@@ -327,6 +333,21 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
         }
         case "transfers": return { transfers: await listTransfers(await signedIn(ctx)) };
         case "cancel_transfer": { const id = need("transfer_id"); await (await signedIn(ctx)).request("DELETE", `/v1/transfers/${encodeURIComponent(id)}`); return { canceled: id }; }
+        case "share_database": case "unshare_database": {
+          const reader = need("reader"), { api, db } = await database(ctx, { project: a.project });
+          if (a.action === "share_database") {
+            const s = (await api.request<Share>("POST", `/v1/databases/${db.id}/shares`, { body: { project: reader, ...(a.share_name ? { name: a.share_name } : {}) } })).data;
+            return { share: s, next_step: `Ready in about a minute (shared_databases shows it). ${s.variable ? `${s.project.slug} gets it in ${s.variable}` : `Set a variable of ${s.project.slug} to ${s.reference} (set_env)`}; then deploy ${s.project.slug} again.` };
+          }
+          const s = await findShare(api, db.id, reader), r = await api.request<Share>("DELETE", `/v1/databases/${db.id}/shares/${s.id}`);
+          return { stopped: s.project.slug, database: db.name, ...(r.body?.requires === "redeploy" ? { next_step: `${s.variable} is removed from ${s.project.slug}: deploy it again.` } : {}) };
+        }
+        case "shared_databases": {
+          const { api, project } = await proj(), o = await overview(api, project.id), env = pickEnvironment(o);
+          const dbs = ((await api.request<A[]>("GET", `/v1/environments/${env.id}/databases`)).data ?? []).filter((d) => d.engine === "postgres");
+          return { project: project.slug, shared_with: (await Promise.all(dbs.map(async (d) => (await api.request<A[]>("GET", `/v1/databases/${d.id}/shares`)).data ?? []))).flat(),
+            reads: (await api.request<A[]>("GET", `/v1/projects/${project.id}/shared-databases`)).data ?? [] };
+        }
         case "files": case "file_link": {
           const { api, project } = await proj(), b = pickBucket(await listBuckets(api, project.id), a.bucket, project.slug);
           if (a.action === "files") return { bucket: b.name, ...(await readFolder(api, b.id, a.folder, a.cursor)) };

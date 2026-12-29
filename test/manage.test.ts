@@ -145,6 +145,22 @@ describe("manage_project (MCP)", () => {
     expect((await m({ action: "members" })).members).toHaveLength(1);
   });
 
+  it("sharing a database: the whole path, no password in any answer (D138)", async () => {
+    const status = "ready", sh = { id: "sh_1", database: { id: "db_1", name: "db", project: { id: "prj_9", slug: "my-app", name: "My app" } }, project: { id: "prj_2", slug: "reports", name: "Reports" }, name: "my-app", access: "read",
+  reference: "${{my-app.DATABASE_URL}}", variable: "MY_APP_DATABASE_URL", status, status_reason: null };
+    const a = api({ "GET /v1/environments/env_9/databases": () => json({ data: [{ id: "db_1", name: "db", engine: "postgres", status: "ready" }] }),
+      "POST /v1/databases/db_1/shares": () => json({ data: { ...sh, status: "creating" }, requires: "redeploy" }, 202), "GET /v1/databases/db_1/shares": () => json({ data: [sh] }),
+      "GET /v1/projects/prj_9/shared-databases": () => json({ data: [] }), "DELETE /v1/databases/db_1/shares/sh_1": () => json({ data: sh, requires: "redeploy" }) }), m = tool(a);
+    const r = await m({ action: "share_database", reader: "reports", share_name: "shop" });
+    expect(a.of("POST", "/v1/databases/db_1/shares")[0]!.body).toEqual({ project: "reports", name: "shop" });
+    expect(r.next_step).toContain("MY_APP_DATABASE_URL");
+    const l = await m({ action: "shared_databases" });
+    expect([l.shared_with, l.reads]).toEqual([[sh], []]);
+    expect(await m({ action: "unshare_database", reader: "reports" })).toMatchObject({ stopped: "reports", database: "db" });
+    expect(a.of("GET", "/v1/databases/db_1/shares/.*credentials")).toHaveLength(0);
+    await expect(m({ action: "share_database" })).rejects.toMatchObject({ message: "share_database needs reader" });
+  });
+
   it("a missing argument says which one", async () => {
     const m = tool(api());
     await expect(m({ action: "rename" })).rejects.toMatchObject({ message: "rename needs address" });

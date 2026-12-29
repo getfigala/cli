@@ -54,14 +54,25 @@ export function listFiles(root: string): { files: string[]; skipped: Packed["ski
   return { files, skipped };
 }
 
-export async function packFolder(root: string, max = MAX_UPLOAD_BYTES, home = homedir()): Promise<Packed> {
-  if (!statSync(root).isDirectory()) throw new CliError(`not a folder: ${root}`, EXIT.usage);
+/**
+ * What can be told from the folder alone. `figala deploy` asks this before it creates anything on the platform (a deployment
+ * before sign-in, a project): a new terminal opens in the home folder, and the command used to leave an empty deployment behind.
+ */
+export function checkFolder(root: string, home = homedir()): ReturnType<typeof listFiles> {
+  if (!existsSync(root) || !statSync(root).isDirectory()) throw new CliError(`not a folder: ${root}`, EXIT.usage, { code: "deploy.not_a_folder" });
   // Never the home folder or a folder above it: it holds keys, shell history and other projects (0.2.0, 12-22).
   if (isInside(resolve(root), resolve(home))) {
-    throw new CliError(`refusing to upload ${resolve(root)}: it is your home folder or contains it; run the command in the app's own folder`, EXIT.usage);
+    throw new CliError(`refusing to upload ${resolve(root)}: it is your home folder or contains it; run the command in the app's own folder`, EXIT.usage,
+      { code: "deploy.home_folder", next_step: "Go to the app's folder first (cd path/to/your-app), then run the same command there. No app yet? Start from a template: https://figala.dev/templates" });
   }
-  const { files, skipped } = listFiles(root);
-  if (!files.length) throw new CliError("nothing to upload: the folder is empty after the ignore rules", EXIT.usage);
+  const found = listFiles(root);
+  if (!found.files.length) throw new CliError("nothing to upload: the folder is empty after the ignore rules", EXIT.usage,
+    { code: "deploy.empty_folder", next_step: "Run the command in the folder that holds the app's files, or pass it: figala deploy <folder>." });
+  return found;
+}
+
+export async function packFolder(root: string, max = MAX_UPLOAD_BYTES, home = homedir()): Promise<Packed> {
+  const { files, skipped } = checkFolder(root, home);
   const dir = mkdtempSync(join(tmpdir(), "figala-"));
   const file = join(dir, "source.tar.gz");
   // Every path is re-checked on the disk: a file swapped for a link after listing is left out.

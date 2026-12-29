@@ -29,6 +29,13 @@ describe("the tool list", () => {
       if (t.destructive) expect(t.human, t.name).toBe(true);
     }
     expect(TOOLS.filter((t) => t.human).map((t) => t.name).sort()).toEqual(["approve_preview", "rollback", "scale_service", "sleep_environment"]);
+    // A Claude könyvtárának szabálya (review-criteria, 12-28): ami meglévő adatot ír felül vagy töröl, azon ott a destructiveHint.
+    expect(TOOLS.filter((t) => t.overwrites).map((t) => t.name).sort()).toEqual(["connect_git", "mail_setup", "manage_project", "run_job", "set_env", "set_protection", "wordpress"]);
+    // Fizetős projekt csak a felhasználó igenjével jön létre (a könyvtár szabályzata, 4.A): a leírás és a séma is mondja.
+    const uj = TOOLS.find((t) => t.name === "create_project")!;
+    expect(uj.description).toMatch(/next invoice.*confirm: true/);
+    expect(Object.keys((z.toJSONSchema(uj.input) as { properties: object }).properties)).toContain("confirm");
+    for (const t of TOOLS) if (t.readOnly) expect(!!t.overwrites || !!t.destructive, t.name).toBe(false);
   });
 });
 

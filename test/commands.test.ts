@@ -294,6 +294,29 @@ describe("db", () => {
     expect((await run(["db", "cancel"], api)).code).toBe(2);
   });
 
+  it("share waits until the login exists; shares lists both directions; unshare asks first and picks the share by project (D138)", async () => {
+    let status = "creating";
+    const sh = () => ({ id: "sh_1", database: { id: "db_1", name: "db", project: { id: "prj_9", slug: "my-app", name: "My app" } }, project: { id: "prj_2", slug: "reports", name: "Reports" }, name: "my-app", access: "read",
+  reference: "${{my-app.DATABASE_URL}}", variable: "MY_APP_DATABASE_URL", status, status_reason: null });
+    const api = project({ ...routes(),
+      "POST /v1/databases/db_1/shares": () => json({ data: sh(), requires: "redeploy" }, 202),
+      "GET /v1/databases/db_1/shares/sh_1": () => { status = "ready"; return json({ data: sh() }); },
+      "GET /v1/databases/db_1/shares": () => json({ data: [sh()] }),
+      "GET /v1/projects/prj_9/shared-databases": () => json({ data: [] }),
+      "DELETE /v1/databases/db_1/shares/sh_1": () => json({ data: { ...sh(), status: "ended" }, requires: "redeploy" }) });
+    expect((await run(["db", "share"], api)).code).toBe(2);
+    const r = await run(["db", "share", "--with", "reports", "--name", "shop"], api);
+    expect(api.of("POST", "/v1/databases/db_1/shares")[0]!.body).toEqual({ project: "reports", name: "shop" });
+    expect(r.out).toMatchObject({ status: "ready", variable: "MY_APP_DATABASE_URL", next_step: "reports has it in MY_APP_DATABASE_URL; redeploy it: figala redeploy --project reports." });
+    const l = await run(["db", "shares"], api);
+    expect([l.out.shared_with.map((x: { project: { slug: string } }) => x.project.slug), l.out.reads]).toEqual([["reports"], []]);
+    const ask = await run(["db", "unshare", "--with", "reports"], api);
+    expect([ask.code, ask.out.error.code]).toEqual([2, "confirmation_required"]);
+    expect((await run(["db", "unshare", "--with", "nobody", "--yes"], api)).out.error).toMatchObject({ code: "database.not_found", next_step: "Shared with: reports." });
+    expect(api.of("DELETE", "/v1/databases/db_1/shares/sh_1")).toHaveLength(0);
+    expect((await run(["db", "unshare", "--with", "reports", "--yes"], api)).out).toMatchObject({ stopped: "reports", next_step: expect.stringContaining("figala redeploy --project reports") });
+  });
+
   it("ca writes the PEM; with two databases a name is required", async () => {
     const api = project(routes());
     const c = await run(["db", "ca"], api);
