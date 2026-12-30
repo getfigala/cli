@@ -6,13 +6,16 @@ import { bovitmenyJegyzek, bovitmenyTelepites, WpHiba, wpEllenoriz, wpParancs, t
 import { type ReadFile, agencyHandlers } from "./agency-tools.ts";
 import { Api, apiError } from "./api.ts";
 import { type Connect, connectInfo, dnsFields, withHosts } from "./dns-help.ts";
-import { type Ctx, currentProject, defaultPlan, listProjects, overview, pickEnvironment, pickService, signedIn } from "./context.ts";
+import { type Ctx, currentProject, defaultPlan, listProjects, overview, pickEnvironment, pickService, serviceUrl, signedIn, stopped } from "./context.ts";
 import { fileLink, listBuckets, pickBucket, readFolder, typeOf } from "./commands/buckets.ts";
 import { sinceToIso } from "./commands/logs.ts";
 import { eventGroup, listTransfers, orgId, pickChannel, readNotifications, type Members } from "./commands/manage.ts";
 import { ComposeError, composeToFigala } from "./compose.ts";
 import { suggestProjectName } from "./detect.ts";
+import { firstAnswer } from "./first-answer.ts";
 import { CliError, EXIT } from "./output.ts";
+import { redeployService } from "./redeploy.ts";
+import { claimPart, liveSandbox, sandboxState } from "./sandbox.ts";
 import { findShare, type Share } from "./shares.ts";
 
 export type A = Record<string, any>;
@@ -30,6 +33,7 @@ export function noSecrets<T>(v: T): T {
 export async function anyApi(ctx: Ctx): Promise<Api> {
   const api = await ctx.api();
   if (api.auth.kind !== "none") return api;
+  await liveSandbox(ctx);
   const s = ctx.sandboxApi();
   if (s) return s;
   throw needSignIn();
@@ -83,11 +87,21 @@ async function waitWhile(ctx: Ctx, seconds: number | undefined, get: () => Promi
   return x;
 }
 
+/** The app listens where it cannot be reached (localhost, another port): waiting longer does not help, the code or the port has to change. */
+const notReachable = (d: A) => d.status === "starting" && d.hint?.code === "start.not_reachable";
 const deploymentView = (d: A, detailed: boolean) => ({
-  id: d.id, status: d.status, service_id: d.service_id, build_id: d.build_id, trigger: d.trigger, failure: d.failure ?? null,
+  id: d.id, status: d.status, service_id: d.service_id, build_id: d.build_id, trigger: d.trigger, failure: d.failure ?? null, ...(d.hint ? { hint: d.hint } : {}),
   created_at: d.created_at, live_at: d.live_at, ...(detailed ? { reason: d.reason, events: d.events, image_digest: d.image_digest } : {}),
-  ...(d.status === "failed" ? { next_step: "Call explain_failure with this deployment_id." } : UNDERWAY.includes(d.status) ? { next_step: "Call deployment_status again with wait_seconds 50." } : {}),
+  ...(d.status === "failed" ? { next_step: "Call explain_failure with this deployment_id." } : notReachable(d) ? { next_step: `Do not wait for it. ${d.hint.fix[0]} Then deploy again: the new deployment replaces this one.` } : UNDERWAY.includes(d.status) ? { next_step: "Call deployment_status again with wait_seconds 50." } : {}),
 });
+
+/** What the app says on its address, for a deployment that went live in the last minutes: an agent calls the work done here. */
+async function answerOf(ctx: Ctx, api: Api, d: A) {
+  if (!(Date.now() - Date.parse(d.live_at ?? "") < 600_000)) return null;
+  const svc = (await api.request<A>("GET", `/v1/services/${d.service_id}`).catch(() => null))?.data;
+  const url = (svc?.urls ?? []).find((u: string) => /^https:\/\/[a-z0-9-]+\.figala\.app\/?$/.test(u)) ?? null;
+  return svc?.live_deployment_id === d.id ? firstAnswer(url, ctx.outside ?? ctx.fetch, ctx.sleep, { tries: 1, timeoutMs: 6_000 }) : null;
+}
 
 export interface ToolSide {
   side: "local" | "remote";
@@ -100,10 +114,22 @@ export interface ToolSide {
 }
 
 /** Next steps that name tools instead of CLI commands (an agent on MCP calls tools). */
-function toolNextStep(code: unknown, side: ToolSide["side"]): string | null {
-  if (code === "project.unknown") return `Pass project (its slug or id; list_projects lists them)${side === "local" ? ", or deploy the folder: that creates the project" : ""}.`;
-  if (code === "project.not_found") return "Call list_projects for the projects of this organization.";
+function toolNextStep(code: unknown, side: ToolSide["side"], a: A): string | null {
+  if (code === "project.already_claimed") return "Call deploy again without project to update it; manage_project with action rename changes its name. For a second, separate project repeat this call.";
+  if (code === "sandbox.expired") return "Call deploy again for a new one and give the user its claim_url at once; or call login first, then the app goes straight into their account.";
+  // An account without a project: a template and a repository need one first, only a folder makes its own.
+  if (code === "project.unknown") return `Pass project (its slug or id; list_projects lists them). If there is none yet, call create_project first, then repeat this call with it${side === "local" && !a.template && !a.repo ? "; or deploy the folder: that creates the project" : ""}.`;
+  if (code === "project.not_found") return "Call list_projects for the projects of this organization, or create_project for a new one.";
   return null;
+}
+
+const SIGN_IN = "Call the login tool, give the user its link, and call login again after they approved.";
+/** What a signed-out agent does next. Deploying before sign-in is offered only where it works: not at its limit, not after a claim, not in a folder that belongs to a project already. */
+function signInStep(code: unknown, linked: boolean): string {
+  if (code === "auth.required" && !linked) return needSignIn().data!.next_step as string;
+  if (code === "sandbox.daily_limit" || code === "sandbox.no_capacity") return `Do not deploy again before sign-in. ${SIGN_IN} Then deploy: signed in there is no such limit.`;
+  if (code === "sandbox.claimed") return `${SIGN_IN} Then deploy: it updates the same project.`;
+  return `${SIGN_IN} Then repeat this call.`;
 }
 
 /**
@@ -112,13 +138,14 @@ function toolNextStep(code: unknown, side: ToolSide["side"]): string | null {
  */
 export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler> {
   const h = (f: (ctx: Ctx, a: A) => Promise<A>): Handler => async (a) => {
+    let ctx: Ctx | null = null;
     try {
-      return noSecrets(await f(mk(), a));
+      return noSecrets(await f(ctx = mk(), a));
     } catch (e) {
       if (e instanceof CliError) {
         // A sign-in error points to the login tool (locally) or to the client's own sign-in (remotely), never to a terminal command.
-        if (e.exit === EXIT.login) throw new CliError(e.message, e.exit, { ...e.data, next_step: o.side === "local" ? needSignIn().data!.next_step : "Sign in again in the client (OAuth)." });
-        const next = toolNextStep(e.data?.code, o.side);
+        if (e.exit === EXIT.login) throw new CliError(e.message, e.exit, { ...e.data, next_step: o.side === "local" ? signInStep(e.data?.code, Boolean(ctx?.link)) : "Sign in again in the client (OAuth)." });
+        const next = toolNextStep(e.data?.code, o.side, a);
         if (next) throw new CliError(e.message, e.exit, { ...e.data, next_step: next });
       }
       throw e;
@@ -129,8 +156,13 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
     whoami: h(async (ctx) => {
       const api = await ctx.api();
       if (api.auth.kind === "none") {
-        return { signed_in: false, sandbox: ctx.sandbox ? { id: ctx.sandbox.id, url: ctx.sandbox.url, expires_at: ctx.sandbox.expires_at } : null,
-          next_step: "Call login and give the user its link; a folder can also be deployed before sign-in (deploy)." };
+        // The folder's app deployed before sign-in: its claim link, or that the user claimed it meanwhile (offline: as stored).
+        await sandboxState(ctx).catch(() => null);
+        const s = ctx.sandbox;
+        if (!s && ctx.link?.claimed) return { signed_in: false, sandbox: { status: "claimed", project_id: ctx.link.project_id }, next_step: signInStep("sandbox.claimed", true) };
+        const c = s && ctx.sandboxApi() ? await claimPart(ctx, ctx.sandboxApi()!, s) : null;
+        return { signed_in: false, sandbox: s ? { id: s.id, url: s.url, expires_at: s.expires_at, ...c?.data } : null,
+          next_step: c ? c.say : ctx.link ? signInStep("auth.required", true) : "Call login and give the user its link; a folder can also be deployed before sign-in (deploy)." };
       }
       const me = (await api.request<A>("GET", "/v1/me")).data;
       return { signed_in: true, user: me.user ? { email: me.user.email, name: me.user.name } : null, organization: me.organization,
@@ -140,8 +172,9 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
     list_projects: h(async (ctx) => ({ projects: await listProjects(await signedIn(ctx)) })),
     project_status: h(async (ctx, a) => {
       const { project, o } = await target(ctx, a);
-      if (a.response_format === "detailed") return { project, ...o };
-      return { project: { id: o.id, slug: o.slug, url: o.url, plan: project.plan }, environments: o.environments.map((e) => e.name),
+      const stop = stopped(o), all = stop ? { stopped: stop.reason, next_step: stop.say } : {};
+      if (a.response_format === "detailed") return { project, ...o, ...all };
+      return { project: { id: o.id, slug: o.slug, url: o.url, plan: project.plan }, ...all, environments: o.environments.map((e) => e.name),
         services: o.services.map((s) => ({ name: s.name, type: s.type, primary: s.primary, url: s.urls[0] ?? null, live_deployment_id: s.live_deployment_id,
           last_deployment: s.last_deployment ? { id: s.last_deployment.id, status: s.last_deployment.status, failure_code: s.last_deployment.failure?.code ?? null } : null })) };
     }),
@@ -182,12 +215,9 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
         // Az élő verzió újra, build nélkül (a változók így érvényesülnek; mappából telepített szolgáltatásnál a távoli MCP-n
         // csak így; a 8. lépés átvétele találta, hogy hiányzott).
         const { api, svc, o } = await svcTarget(ctx, a);
-        if (!svc.live_deployment_id) throw new CliError(`service ${svc.name} has no live deployment`, EXIT.error, { code: "deployment.none", next_step: "Deploy it first." });
-        const live = (await api.request<A>("GET", `/v1/deployments/${svc.live_deployment_id}`)).data;
-        const body = live.build_id ? { build_id: live.build_id } : live.image_repo && live.image_digest ? { image: `${live.image_repo}@${live.image_digest}` } : null;
-        if (!body) throw new CliError("the live deployment has neither a build nor an image to deploy again", EXIT.error, { code: "deployment.not_redeployable" });
-        const d = (await api.request<A>("POST", `/v1/services/${svc.id}/deployments`, { body })).data;
-        return { deployment_id: d.id, redeploy_of: live.id, service: svc.name, url: svc.urls[0] ?? o.url, next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
+        const r = await redeployService(api, svc, "mcp");
+        return { deployment_id: r.deployment_id, ...(r.rebuild ? { build_id: r.build_id } : {}), redeploy_of: r.redeploy_of, service: svc.name, url: serviceUrl(svc, o.url),
+          ...(r.from === "last_attempt" ? { note: `Nothing was live yet: ${r.rebuild ? "the last code is built again" : "the last attempt starts again"}.` } : {}), next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
       }
       if (a.template) {
         const { project, api } = await currentProject(ctx, await signedIn(ctx), a.project);
@@ -202,7 +232,7 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
       if (a.repo) {
         const { api, svc, o } = await svcTarget(ctx, a);
         const b = (await api.request<A>("POST", `/v1/services/${svc.id}/builds`, { body: { source: "git", deploy: true, ...(a.ref ? { ref: a.ref } : {}) } })).data;
-        return { deployment_id: b.deployment_id, build_id: b.id, service: svc.name, url: svc.urls[0] ?? o.url, next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
+        return { deployment_id: b.deployment_id, build_id: b.id, service: svc.name, url: serviceUrl(svc, o.url), next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
       }
       if (!o.deployFolder) {
         throw new CliError("the remote server cannot see local files: deploy a repository or a template", EXIT.usage, { code: "deploy.source_required",
@@ -219,8 +249,10 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
     deployment_status: h(async (ctx, a) => {
       const api = await anyApi(ctx);
       const d = await waitWhile(ctx, a.wait_seconds, async () => (await api.request<A>("GET", `/v1/deployments/${encodeURIComponent(a.deployment_id)}`)).data,
-        (x) => UNDERWAY.includes(x.status));
-      return deploymentView(d, a.response_format === "detailed");
+        (x) => UNDERWAY.includes(x.status) && !notReachable(x));
+      const claim = d.status === "live" && api.auth.kind === "sandbox" && ctx.sandbox ? await claimPart(ctx, api, ctx.sandbox) : null;
+      const answer = d.status === "live" && api.auth.kind !== "sandbox" ? await answerOf(ctx, api, d) : null;
+      return { ...deploymentView(d, a.response_format === "detailed"), ...(answer ? { first_answer: answer, ...(answer.status !== 404 ? { next_step: answer.fix } : {}) } : {}), ...(claim ? { url: ctx.sandbox!.url, ...claim.data, next_step: claim.say } : {}) };
     }),
     logs: h(async (ctx, a) => {
       const limit = a.limit ?? 100;
@@ -567,6 +599,6 @@ async function scopePath(ctx: Ctx, a: A) {
   const scope = a.scope ?? "service";
   if (scope === "environment") { const e = pickEnvironment(o, a.environment); return { api, path: `/v1/environments/${e.id}/variables`, name: e.name }; }
   if (scope === "project") return { api, path: `/v1/projects/${project.id}/variables`, name: project.slug };
-  const s = pickService(o, a.service, ctx.link?.service_id);
+  const s = pickService(o, a.service, ctx.link?.service_id, "Before the first deployment use scope \"project\": every service of the project gets the variable.");
   return { api, path: `/v1/services/${s.id}/variables`, name: s.name };
 }

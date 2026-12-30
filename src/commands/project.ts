@@ -3,10 +3,11 @@ import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { COMPOSE_FILES, COMPOSE_MAX, ComposeError, type ComposeResult, composeToFigala } from "../compose.ts";
 import { readConfig, writeConfig, writeLink } from "../config.ts";
-import { type Ctx, confirm, currentProject, listProjects, locateProject, overview, signedIn } from "../context.ts";
+import { type Ctx, confirm, currentProject, listProjects, locateProject, needLogin, overview, signedIn, stopped } from "../context.ts";
 import { detectProject, projectNameProblems, renderToml, suggestProjectName } from "../detect.ts";
 import { openBrowser } from "../login.ts";
 import { CliError, EXIT, UsageError } from "../output.ts";
+import { claimedError, linkClaimed } from "../sandbox.ts";
 import { claimStatus } from "./claim.ts";
 
 /** The Compose file of the folder, converted. Without --from a file that only has supporting services (a development
@@ -130,6 +131,7 @@ export async function projects(ctx: Ctx, args: string[] = [], flags: { yes: bool
 export async function status(ctx: Ctx, flags: { project?: string | undefined }) {
   const api0 = await ctx.api();
   if (api0.auth.kind === "none" || api0.auth.kind === "sandbox") {
+    if (!ctx.sandbox && api0.auth.kind === "none" && ctx.link) throw ctx.link.claimed ? claimedError() : needLogin();
     if (!ctx.sandbox && api0.auth.kind === "none") throw new CliError("not signed in, and no deployment in this folder", EXIT.login,
       { code: "auth.required", next_step: "Run `figala deploy` (works without an account) or `figala login`." });
     const s = await claimStatus(ctx);
@@ -138,16 +140,18 @@ export async function status(ctx: Ctx, flags: { project?: string | undefined }) 
       const o = await overview(ctx.sandboxApi()!, ctx.sandbox.project_id).catch(() => null);
       if (o) out.services = o.services.map(svcView);
       out.next_step = "Nobody can see the app until it is claimed: `figala claim` gives the link for the user.";
-    } else if (s.status === "claimed") out.next_step = "Sign in to continue: `figala login`.";
-    ctx.out.result(out, `Before sign-in: ${s.status}${ctx.sandbox ? `, ${ctx.sandbox.url}, until ${ctx.sandbox.expires_at}` : ""}`);
+    } else if (s.status === "claimed") out.next_step = claimedError().data!.next_step;
+    const text = `Before sign-in: ${s.status}${ctx.sandbox ? `, ${ctx.sandbox.url}, until ${ctx.sandbox.expires_at}` : ""}`;
+    if (s.status === "claimed") linkClaimed(ctx, s.projectId);
+    ctx.out.result(out, text);
     return EXIT.ok;
   }
   const { project, api } = await currentProject(ctx, api0, flags.project);
   const o = await overview(api, project.id);
-  const services = o.services.map(svcView);
-  const lines = [`${o.slug}  ${project.plan}  ${o.url}`, ...services.map((s) =>
+  const services = o.services.map(svcView), stop = stopped(o);
+  const lines = [`${o.slug}  ${project.plan}  ${o.url}`, ...(stop ? [stop.say] : []), ...services.map((s) =>
     `  ${s.name.padEnd(16)} ${String(s.last_deployment?.status ?? "never deployed").padEnd(12)} ${s.urls[0] ?? ""}${s.last_deployment?.failure ? `\n    ${s.last_deployment.failure.code}: ${s.last_deployment.failure.message ?? ""}` : ""}`)];
-  ctx.out.result({ project: { id: o.id, slug: o.slug, plan: project.plan, status: project.status, url: o.url }, services, environments: o.environments }, lines.join("\n"));
+  ctx.out.result({ project: { id: o.id, slug: o.slug, plan: project.plan, status: o.status ?? project.status, url: o.url }, ...(stop ? { stopped: stop.reason, next_step: stop.say } : {}), services, environments: o.environments }, lines.join("\n"));
   return EXIT.ok;
 }
 

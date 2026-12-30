@@ -2,14 +2,17 @@
 //
 // - For a person at a terminal: the code and the link go to stderr, the browser opens (https only), we wait.
 // - For an agent or CI it never blocks: it prints the link and the code (also in the JSON), saves the pending login, and
-//   exits with 3. The agent gives the link to the user, then `figala login --continue` waits for the approval.
+//   exits with 3. The agent gives the link to the user, then `figala login --continue` waits for the approval. A second
+//   `figala login` keeps the link that waits: the user may be approving it right now, and a new one would lose that.
 // - `figala login --with-token` reads an fgl_ API token from stdin (never from the command line, where other processes see it).
 // - The token never goes to stdout. Polling follows RFC 8628 3.5: at least `interval` seconds, +5 on slow_down. A 429 (the
-//   server's rate limit, shared by everyone behind one address) is a slow_down too, waiting at least its Retry-After.
+//   server's rate limit, shared by everyone behind one address) is a slow_down too, waiting at least its Retry-After, and so is
+//   a dropped connection or a 5xx. When the wait ends on one of these, we say that the check did not get through: the user may
+//   have approved long ago, and "not approved yet" would send them back to the link for nothing.
 import { spawn } from "node:child_process";
 import { join } from "node:path";
-import { Api } from "./api.ts";
-import { configDir, type CredentialStore, readConfig, readJson, writeConfig, writePrivateJson } from "./config.ts";
+import { Api, unreachable } from "./api.ts";
+import { checkConfigWritable, configDir, type CredentialStore, readConfig, readJson, writeConfig, writePrivateJson } from "./config.ts";
 import { CliError, EXIT, type Out } from "./output.ts";
 import { rmSync } from "node:fs";
 
@@ -41,20 +44,26 @@ export function openBrowser(url: string) {
 
 async function startDevice(c: CliOAuth, api: string, f: typeof fetch): Promise<Pending> {
   const res = await f(c.device_authorization_endpoint, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-    body: new URLSearchParams({ client_id: c.client_id, scope: c.scopes.join(" "), resource: c.resource }) });
+    body: new URLSearchParams({ client_id: c.client_id, scope: c.scopes.join(" "), resource: c.resource }) }).catch((e) => { throw unreachable(new URL(c.device_authorization_endpoint).host, e); });
   const j = await res.json().catch(() => ({})) as Record<string, any>;
+  if (res.status === 429) throw new CliError("too many sign-ins from this network just now", EXIT.error, { code: "login.rate_limited", retryable: true, next_step: `Run \`figala login\` again in ${retryAfter(res) || 30} seconds.` });
   if (!res.ok || !j.device_code) throw new CliError(`the sign-in could not start (${res.status} ${j.error ?? ""})`, EXIT.error, { code: "login.start_failed", retryable: true });
   return { api, client_id: c.client_id, token_endpoint: c.token_endpoint, resource: c.resource, device_code: j.device_code, user_code: j.user_code,
     verification_uri: j.verification_uri, verification_uri_complete: j.verification_uri_complete ?? null,
     interval: Math.max(1, Number(j.interval ?? 5)), expires_at: Date.now() + Number(j.expires_in ?? 900) * 1000 };
 }
 
-type Poll = { status: "ok"; access_token: string; refresh_token?: string; expires_in?: number } | { status: "pending" | "denied" | "expired" };
+/** `unchecked`: the last check did not get through (rate limit, network, server), so the approval may already be there. */
+type Poll = { status: "ok"; access_token: string; refresh_token?: string; expires_in?: number } | { status: "pending"; unchecked?: "rate_limited" | "unreachable"; retryAfter?: number } | { status: "denied" | "expired" };
 
-async function pollOnce(p: Pending, f: typeof fetch): Promise<Poll & { slowDown?: boolean; retryAfter?: number }> {
+/** Seconds to wait: the standard header, or the auth library's own X-Retry-After. */
+const retryAfter = (res: Response) => Math.min(Number(res.headers.get("retry-after")) || Number(res.headers.get("x-retry-after")) || 0, 300);
+
+async function pollOnce(p: Pending, f: typeof fetch): Promise<Poll & { slowDown?: boolean }> {
   const res = await f(p.token_endpoint, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: p.device_code, client_id: p.client_id }) });
-  if (res.status === 429) return { status: "pending", slowDown: true, retryAfter: Math.min(Number(res.headers.get("retry-after")) || 0, 300) };
+    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: p.device_code, client_id: p.client_id }) }).catch(() => null);
+  if (res?.status === 429) return { status: "pending", slowDown: true, unchecked: "rate_limited", retryAfter: retryAfter(res) };
+  if (!res || res.status >= 500) return { status: "pending", slowDown: true, unchecked: "unreachable" };
   const j = await res.json().catch(() => ({})) as Record<string, any>;
   if (res.ok && j.access_token) return { status: "ok", access_token: j.access_token, refresh_token: j.refresh_token, expires_in: j.expires_in };
   if (j.error === "authorization_pending") return { status: "pending" };
@@ -66,14 +75,38 @@ async function pollOnce(p: Pending, f: typeof fetch): Promise<Poll & { slowDown?
 
 /** Polls until approved, denied, expired, or `until` (ms epoch). */
 async function poll(p: Pending, f: typeof fetch, until: number, sleep: (ms: number) => Promise<void>): Promise<Poll> {
-  let interval = p.interval * 1000;
-  while (Date.now() < Math.min(until, p.expires_at)) {
+  let interval = p.interval * 1000, last: Poll = { status: "pending" };
+  const end = Math.min(until, p.expires_at);
+  while (Date.now() < end) {
     const r = await pollOnce(p, f);
     if (r.status !== "pending") return r;
+    last = r;
     if (r.slowDown) interval += 5000;
-    await sleep(Math.max(interval, (r.retryAfter ?? 0) * 1000));
+    const wait = Math.max(interval, (r.retryAfter ?? 0) * 1000), left = end - Date.now();
+    if (wait >= left) { await sleep(Math.max(0, left)); break; } // a tool call must return in time, whatever the server asks for
+    await sleep(wait);
   }
-  return { status: Date.now() >= p.expires_at ? "expired" : "pending" };
+  return Date.now() >= p.expires_at ? { status: "expired" } : last;
+}
+
+/** Why there is no approval yet, and what to do: `again` is the command or the tool to call. */
+function pendingText(r: Extract<Poll, { status: "pending" }>, p: Pending, again: string) {
+  const link = p.verification_uri_complete ?? p.verification_uri;
+  if (r.unchecked === "rate_limited") return { code: "login.rate_limited", message: "the approval could not be checked yet: too many sign-in checks from this network",
+    next_step: `If the user already approved, nothing is lost: ${again} in ${Math.max(10, r.retryAfter ?? 0)} seconds. If not, the link is ${link}.` };
+  if (r.unchecked === "unreachable") return { code: "login.unreachable", message: "the approval could not be checked yet: Figala did not answer",
+    next_step: `If the user already approved, nothing is lost: ${again} in 10 seconds. If not, the link is ${link}.` };
+  return { code: "login.pending", message: "no approval yet", next_step: `Not approved yet: ask the user to open ${link}, check that it shows the code ${p.user_code}, and approve; then ${again}.` };
+}
+
+const REUSE_MS = 5 * 60_000;
+/** The sign-in that already waits for this API address, asked once: approved meanwhile, or still open long enough to give its link again. */
+async function waiting(ctx: LoginContext, f: typeof fetch): Promise<{ pending: Pending; first: Poll | null } | null> {
+  const p = readJson<Pending>(pendingFile(ctx.env));
+  if (!p || p.api !== ctx.apiBase || p.expires_at <= Date.now()) return null;
+  const r = await pollOnce(p, f).catch(() => null);
+  if (r?.status === "ok") return { pending: p, first: r };
+  return r?.status === "pending" && p.expires_at - Date.now() > REUSE_MS ? { pending: p, first: null } : null;
 }
 
 /** After a successful sign-in: the user and the organizations; the only organization becomes the default. */
@@ -110,8 +143,11 @@ export async function login(ctx: LoginContext, o: { continue?: boolean; withToke
   if (o.continue && (!pending || pending.expires_at <= Date.now())) {
     throw new CliError("no sign-in is waiting (or it expired); run `figala login` again", EXIT.login, { code: "login.no_pending", next_step: "Run `figala login` to get a new link." });
   }
+  const again = pending ? null : await waiting(ctx, f);
+  if (again?.first) pending = again.pending;
   if (!pending) {
-    pending = await startDevice(await cliOAuth(ctx.api, ctx.env), ctx.apiBase, f);
+    checkConfigWritable(ctx.env);
+    pending = again?.pending ?? await startDevice(await cliOAuth(ctx.api, ctx.env), ctx.apiBase, f);
     writePrivateJson(pendingFile(ctx.env), pending);
     const link = pending.verification_uri_complete ?? pending.verification_uri;
     ctx.out.info(`To sign in, open ${link}\nand check that the page shows the code ${pending.user_code}.`);
@@ -126,11 +162,14 @@ export async function login(ctx: LoginContext, o: { continue?: boolean; withToke
     else ctx.out.info("Waiting for the approval…");
   }
   const until = Date.now() + (o.timeoutSec ?? 900) * 1000;
-  const r = await poll(pending, f, until, sleep);
+  const r = again?.first ?? await poll(pending, f, until, sleep);
   if (r.status !== "ok") {
-    if (r.status !== "pending") rmSync(pendingFile(ctx.env), { force: true });
-    const msg = r.status === "denied" ? "the sign-in was denied" : r.status === "expired" ? "the sign-in link expired" : "no approval yet";
-    throw new CliError(msg, EXIT.login, { code: `login.${r.status}`, next_step: r.status === "pending" ? "Run `figala login --continue` again after the user approved." : "Run `figala login` for a new link." });
+    if (r.status === "pending") {
+      const { message, ...rest } = pendingText(r, pending, "run `figala login --continue`");
+      throw new CliError(message, EXIT.login, { ...rest, retryable: true });
+    }
+    rmSync(pendingFile(ctx.env), { force: true });
+    throw new CliError(r.status === "denied" ? "the sign-in was denied" : "the sign-in link expired", EXIT.login, { code: `login.${r.status}`, next_step: "Run `figala login` for a new link." });
   }
   rmSync(pendingFile(ctx.env), { force: true });
   const where = await ctx.store.set({ type: "oauth", access_token: r.access_token, ...(r.refresh_token ? { refresh_token: r.refresh_token } : {}),
@@ -167,6 +206,7 @@ export async function loginStep(ctx: LoginContext, waitSec = 30): Promise<Record
   let pending = readJson<Pending>(pendingFile(ctx.env));
   if (pending && (pending.expires_at <= Date.now() || pending.api !== ctx.apiBase)) pending = null;
   if (!pending) {
+    checkConfigWritable(ctx.env);
     pending = await startDevice(await cliOAuth(ctx.api, ctx.env), ctx.apiBase, f);
     writePrivateJson(pendingFile(ctx.env), pending);
     return { status: "pending", verification_uri: pending.verification_uri, verification_uri_complete: pending.verification_uri_complete, user_code: pending.user_code,
@@ -175,8 +215,9 @@ export async function loginStep(ctx: LoginContext, waitSec = 30): Promise<Record
   }
   const r = await poll(pending, f, Date.now() + waitSec * 1000, sleep);
   if (r.status === "pending") {
+    const t = pendingText(r, pending, "call login again");
     return { status: "pending", verification_uri_complete: pending.verification_uri_complete ?? pending.verification_uri, user_code: pending.user_code,
-      next_step: "Not approved yet: ask the user to open the link and approve, then call login again." };
+      ...(r.unchecked ? { reason: t.message } : {}), next_step: t.next_step };
   }
   rmSync(pendingFile(ctx.env), { force: true });
   if (r.status !== "ok") throw new CliError(r.status === "denied" ? "the sign-in was denied" : "the sign-in link expired", EXIT.login,

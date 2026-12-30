@@ -68,6 +68,23 @@ describe("local MCP", () => {
       last_deployment: { id: "dep_2", status: "live", failure_code: null } });
   });
 
+  it("project_status: a project the platform keeps stopped, or a paused one, says so and what starts it again, although its last deployment is live", async () => {
+    for (const [extra, reason, say] of [
+      [{ status: "suspended", suspended: { reason: "payment_overdue", not_free: null } }, "payment_overdue", /is stopped: an invoice .* is still open\. The user pays it on the Billing page/],
+      // Ordered already: choosing a plan again would be refused (409), so the way on is its start or its payment.
+      [{ status: "suspended", suspended: { reason: "plan_ended", not_free: null }, pending_plan: { plan: "pro", starts_at: "2027-01-09T10:00:00.000Z" }, pending_payment: null }, "plan_ended", /^The project is stopped until its new plan starts: the plan is ordered and starts on 2027-01-09; the user can start it now on the Billing page/],
+      [{ status: "suspended", suspended: { reason: "plan_ended", not_free: null }, pending_plan: null, pending_payment: { plan: "pro", pay_by: null } }, "plan_ended", /first payment did not go through\. The user pays it on the Billing page/],
+      [{ status: "suspended", suspended: { reason: "payment_overdue", not_free: null }, pending_plan: null, pending_payment: { plan: "pro", pay_by: null } }, "payment_overdue", /an invoice .* is still open/],
+      [{ status: "paused", suspended: null }, "paused", /paused.*figala resume.*next deployment starts it again/]] as const) {
+      const { c, ready } = connect(fakeApi(routes({ "GET /v1/projects/prj_9": () => json({ data: { ...overview, ...extra } }) })), TOKEN);
+      await ready;
+      for (const response_format of ["concise", "detailed"]) expect((await call(c, "project_status", { project: "my-app", response_format })).body).toMatchObject({ stopped: reason, next_step: expect.stringMatching(say) });
+    }
+    const { c, ready } = connect(fakeApi(routes()), TOKEN);
+    await ready;
+    expect((await call(c, "project_status", { project: "my-app" })).body.stopped).toBeUndefined();
+  });
+
   it("login: the first call gives the link, the next one waits for the approval and signs in", async () => {
     let polls = 0;
     const api = fakeApi(routes({
@@ -86,6 +103,32 @@ describe("local MCP", () => {
     expect((await call(c, "whoami")).body.signed_in).toBe(true);
   });
 
+  it("login with a config folder that cannot be written: no link is made, the server's env is named", async () => {
+    const api = fakeApi(routes());
+    const { c, ready } = connect(api, { FIGALA_CONFIG_DIR: join(f.dir, "package.json", "figala") });
+    await ready;
+    const r = await call(c, "login");
+    expect(r.error).toBe(true);
+    expect(r.body.error).toMatchObject({ code: "config.not_writable", next_step: expect.stringMatching(/`figala mcp`: in the server's env/) });
+    expect(api.calls).toHaveLength(0);
+  });
+
+  it("login: under a rate limit it returns at once, and says the approval is not lost", async () => {
+    let polls = 0;
+    const api = fakeApi(routes({
+      "GET /v1/cli": () => json({ client_id: "figala-cli", device_authorization_endpoint: `${API}/api/auth/device/code`, token_endpoint: `${API}/api/auth/oauth2/token`, resource: API, scopes: ["read"] }),
+      "POST /api/auth/device/code": () => json({ device_code: "dc-secret", user_code: "ABCD-EFGH", verification_uri: "https://figala.dev/device", verification_uri_complete: "https://figala.dev/device?user_code=ABCD-EFGH", interval: 1, expires_in: 900 }),
+      "POST /api/auth/oauth2/token": () => (++polls < 2 ? new Response("", { status: 429, headers: { "x-retry-after": "45" } }) : json({ access_token: "at-secret", expires_in: 3600 })),
+    }));
+    const { c, ready } = connect(api, {});
+    await ready;
+    await call(c, "login");
+    const b = (await call(c, "login")).body;
+    expect(b).toMatchObject({ status: "pending", user_code: "ABCD-EFGH", reason: expect.stringMatching(/too many sign-in checks/), next_step: expect.stringMatching(/already approved, nothing is lost: call login again in 45 seconds/) });
+    expect(JSON.stringify(b)).not.toMatch(/not approved/i);
+    expect((await call(c, "login")).body).toMatchObject({ status: "signed_in" });
+  });
+
   it("deploy: the folder (inside the working folder only), and a repo builds the connected branch", async () => {
     writeToml();
     const api = fakeApi(routes());
@@ -100,6 +143,27 @@ describe("local MCP", () => {
     expect(api.of("POST", "/v1/services/svc_9/builds").at(-1)!.body).toEqual({ source: "git", deploy: true, ref: "next" });
     expect(r.body.deployment_id).toBe("dep_3");
     expect((await call(c, "deployment_status", { deployment_id: "dep_3" })).body).toMatchObject({ status: "building", next_step: expect.stringMatching(/wait_seconds 50/) });
+  });
+
+  it("deployment_status: a live app that answers an error says so while the deployment is new; an old one and a replaced one are not asked", async () => {
+    writeToml();
+    let live_at = new Date().toISOString(), live_deployment_id = "dep_3", status = 500;
+    const api = fakeApi(routes({
+      "GET /v1/deployments/dep_3": () => json({ data: { id: "dep_3", status: "live", build_id: "bld_3", service_id: "svc_9", live_at, failure: null, events: [] } }),
+      "GET /v1/services/svc_9": () => json({ data: { id: "svc_9", urls: ["https://shop.example.com", "https://my-app.figala.app"], live_deployment_id } }),
+      "GET /": () => new Response("x", { status }) }));
+    const { c, ready } = connect(api, TOKEN);
+    await ready;
+    const ask = async () => (await call(c, "deployment_status", { deployment_id: "dep_3" })).body;
+    expect(await ask()).toMatchObject({ status: "live", first_answer: { status: 500, message: expect.stringMatching(/500 on https:\/\/my-app\.figala\.app/) }, next_step: expect.stringMatching(/logs tool/) });
+    status = 200;
+    expect(await ask()).not.toHaveProperty("first_answer");
+    status = 500; live_deployment_id = "dep_4";
+    expect(await ask()).not.toHaveProperty("first_answer");
+    live_deployment_id = "dep_3"; live_at = new Date(Date.now() - 3600_000).toISOString();
+    expect(await ask()).not.toHaveProperty("first_answer");
+    expect(api.of("GET", "/")).toHaveLength(2);
+    expect(api.of("GET", "/").every((x) => x.auth === null)).toBe(true);
   });
 
   it("deploy redeploy: the live build again without a new build (changed variables take effect); environment picks the service (8. lépés, 11-13)", async () => {
@@ -121,21 +185,89 @@ describe("local MCP", () => {
     await c.close();
   });
 
-  it("deploy before sign-in: the sandbox, claim_url for the user, no token in the result; status with the sandbox token", async () => {
-    const api = fakeApi({
-      "POST /v1/sandbox/deployments": () => json({ data: { id: "sbx_1", agent_token: "fsb_secret", project_id: "prj_s", service_id: "svc_s", environment_id: "env_s",
+  /** The API as a signed-out agent sees it: the app of the sandbox, whose state the test moves. */
+  const beforeSignIn = (extra: Record<string, Handler> = {}) => {
+    const st = { status: "active", links: 0 };
+    return { st, api: fakeApi({ ...routes(),
+      "POST /v1/sandbox/deployments": () => json({ data: { id: "sbx_1", agent_token: "fsb_secret", project_id: "prj_9", service_id: "svc_9", environment_id: "env_9",
         url: "https://quiet-fox.figala.app", expires_at: new Date(Date.now() + 3600_000).toISOString() } }, 201),
-      "POST /v1/services/svc_s/uploads": () => json({ data: { id: "upl_s" } }, 201),
-      "POST /v1/services/svc_s/builds": () => json({ data: { id: "bld_s", deployment_id: "dep_s" } }, 202),
-      "POST /v1/sandbox/deployments/sbx_1/claim": () => json({ data: { claim_url: "https://figala.dev/atvetel?code=BCDF-GHJK", user_code: "BCDF-GHJK", expires_in: 900 } }, 201),
-      "GET /v1/deployments/dep_s": (call) => json({ data: { id: "dep_s", status: call.auth === "Bearer fsb_secret" ? "live" : "unauthorized" } }),
-    });
+      "GET /v1/sandbox/deployments/sbx_1": () => json({ data: { id: "sbx_1", status: st.status } }),
+      "POST /v1/sandbox/deployments/sbx_1/claim": () => json({ data: { claim_url: `https://figala.dev/atvetel?code=CODE-${++st.links}`, user_code: "BCDF-GHJK", expires_in: 900 } }, 201),
+      "GET /v1/deployments/dep_3": (call) => json({ data: { id: "dep_3", status: call.auth === "Bearer fsb_secret" ? "live" : "unauthorized" } }),
+      ...extra }) };
+  };
+
+  it("deploy before sign-in: claim_url and its end for the user, the same link from deployment_status and whoami; no token in the result", async () => {
+    const { api } = beforeSignIn();
     const { c, ready } = connect(api, {});
     await ready;
+    const claim = { claim_url: "https://figala.dev/atvetel?code=CODE-1", claim_expires_at: expect.any(String) };
     const d = await call(c, "deploy", {});
-    expect(d.body).toMatchObject({ deployment_id: "dep_s", url: "https://quiet-fox.figala.app", claim_url: "https://figala.dev/atvetel?code=BCDF-GHJK" });
+    expect(d.body).toMatchObject({ deployment_id: "dep_3", url: "https://quiet-fox.figala.app", ...claim, next_step: expect.stringMatching(/^Give the user claim_url .*deleted at .*deployment_status/) });
     expect(d.raw).not.toContain("fsb_secret");
-    expect((await call(c, "deployment_status", { deployment_id: "dep_s" })).body.status).toBe("live");
+    expect((await call(c, "deployment_status", { deployment_id: "dep_3" })).body).toMatchObject({ status: "live", url: "https://quiet-fox.figala.app", ...claim, next_step: expect.stringMatching(/^Give the user claim_url/) });
+    const w = await call(c, "whoami");
+    expect(w.body).toMatchObject({ signed_in: false, sandbox: { url: "https://quiet-fox.figala.app", ...claim }, next_step: expect.stringMatching(/^Give the user claim_url/) });
+    expect(w.raw).not.toContain("fsb_secret");
+    expect(api.of("POST", "/v1/sandbox/deployments/sbx_1/claim")).toHaveLength(1);
+  });
+
+  it("the user claimed it: every tool asks for login, never for another deploy before sign-in; signed in, deploy updates the same project", async () => {
+    const { st, api } = beforeSignIn();
+    const out = connect(api, {});
+    await out.ready;
+    await call(out.c, "deploy", {});
+    st.status = "claimed";
+    for (const [tool, args] of [["deployment_status", { deployment_id: "dep_3" }], ["deploy", {}], ["logs", {}]] as const) {
+      const r = await call(out.c, tool, args);
+      expect(r.error).toBe(true);
+      expect(r.body.error).toMatchObject({ code: "sandbox.claimed", next_step: expect.stringMatching(/^Call the login tool.*updates the same project/) });
+    }
+    expect((await call(out.c, "whoami")).body).toMatchObject({ signed_in: false, sandbox: { status: "claimed" }, next_step: expect.stringMatching(/^Call the login tool.*same project/) });
+    expect(api.of("POST", "/v1/sandbox/deployments")).toHaveLength(1);
+    const inn = connect(api, TOKEN);
+    await inn.ready;
+    expect((await call(inn.c, "deploy", {})).body).toMatchObject({ deployment_id: "dep_3", project: { id: "prj_9" } });
+    expect(api.of("POST", "/v1/projects")).toHaveLength(0);
+    // Signed out again, the folder belongs to that project: login, and no app before sign-in next to it.
+    for (const step of [(await call(out.c, "deploy", {})).body.error.next_step, (await call(out.c, "whoami")).body.next_step]) {
+      expect(step).toMatch(/^Call the login tool/);
+      expect(step).not.toMatch(/before sign-in|deploy a folder/);
+    }
+    expect(api.of("POST", "/v1/sandbox/deployments")).toHaveLength(1);
+  });
+
+  it("claimed while the agent signed in: the first signed-in deploy goes to the claimed project; another name asks once", async () => {
+    const { st, api } = beforeSignIn();
+    const out = connect(api, {});
+    await out.ready;
+    await call(out.c, "deploy", {});
+    st.status = "claimed";
+    const inn = connect(api, TOKEN);
+    await inn.ready;
+    const other = await call(inn.c, "deploy", { project: "shop" });
+    expect(other.body.error).toMatchObject({ code: "project.already_claimed", project: "my-app", next_step: expect.stringMatching(/^Call deploy again without project .*rename/) });
+    expect((await call(inn.c, "deploy", {})).body).toMatchObject({ project: { id: "prj_9" } });
+    expect(api.of("POST", "/v1/projects")).toHaveLength(0);
+  });
+
+  it("nobody claimed it within the hour: the tools say so and point to a new deploy", async () => {
+    const { st, api } = beforeSignIn();
+    const { c, ready } = connect(api, {});
+    await ready;
+    await call(c, "deploy", {});
+    st.status = "expired";
+    expect((await call(c, "deployment_status", { deployment_id: "dep_3" })).body.error).toMatchObject({ code: "sandbox.expired", next_step: expect.stringMatching(/^Call deploy again.*claim_url/) });
+  });
+
+  it("at the limit of deploys before sign-in the next step is login alone, not one more deploy", async () => {
+    for (const code of ["sandbox.daily_limit", "sandbox.no_capacity"]) {
+      const { c, ready } = connect(beforeSignIn({ "POST /v1/sandbox/deployments": () => json({ error: { code, message: "Not now." } }, 429) }).api, {});
+      await ready;
+      const r = await call(c, "deploy", {});
+      expect(r.body.error).toMatchObject({ code, next_step: expect.stringMatching(/^Do not deploy again before sign-in\. Call the login tool/) });
+      expect(r.body.error.next_step).not.toMatch(/deploy a folder/);
+    }
   });
 
   it("no secret in any result: set_env does not echo, get_env hides secret values, the SMTP password is dropped", async () => {
@@ -184,12 +316,43 @@ describe("local MCP", () => {
     expect(r.body).toMatchObject({ deployment_id: "dep_4", rollback_of: "dep_1" });
   });
 
+  it("a template or a repository in an account without a project points to create_project, a folder does not need it", async () => {
+    const { c, ready } = connect(fakeApi(routes({ "GET /v1/projects": () => json({ data: [], next_cursor: null }) })), TOKEN);
+    await ready;
+    for (const args of [{ template: "metabase" }, { repo: true }]) {
+      const r = await call(c, "deploy", args);
+      expect(r.body.error).toMatchObject({ code: "project.unknown", next_step: expect.stringMatching(/call create_project first, then repeat this call with it\.$/) });
+    }
+    expect((await call(c, "project_status")).body.error.next_step).toMatch(/create_project first.*or deploy the folder/);
+    expect((await call(c, "deploy", { template: "metabase", project: "shop" })).body.error).toMatchObject({ code: "project.not_found", next_step: expect.stringMatching(/create_project/) });
+  });
+
   it("a sign-in error points to the login tool", async () => {
     const { c, ready } = connect(fakeApi(routes()), {});
     await ready;
     const r = await call(c, "list_projects");
     expect(r.error).toBe(true);
     expect(r.body.error).toMatchObject({ code: "auth.required", next_step: expect.stringMatching(/login tool/) });
+  });
+
+  it("deployment_status: an app that cannot be reached is not waited for; the next step is the fix, then deploy again (12-30)", async () => {
+    let reads = 0;
+    const hint = { code: "start.not_reachable", message: "The app has not answered yet on port 3000. It listens on localhost.", fix: ["Listen on 0.0.0.0."] };
+    const api = fakeApi(routes({ "GET /v1/deployments/dep_7": () => json({ data: { id: "dep_7", status: "starting", hint: ++reads > 2 ? hint : null } }) }));
+    const { c, ready } = connect(api, TOKEN);
+    await ready;
+    expect((await call(c, "deployment_status", { deployment_id: "dep_7", wait_seconds: 50 })).body).toMatchObject({ status: "starting", hint, next_step: "Do not wait for it. Listen on 0.0.0.0. Then deploy again: the new deployment replaces this one." });
+    expect(reads).toBe(3);
+  });
+
+  it("deploy redeploy with nothing live yet: the last attempt starts again, and the result says so (12-30)", async () => {
+    const api = fakeApi(routes({ "GET /v1/projects/prj_9": () => json({ data: { ...overview, services: [{ ...overview.services[0], live_deployment_id: null }] } }),
+      "GET /v1/services/svc_9/deployments": () => json({ data: [{ id: "dep_1", status: "failed", build_id: "bld_1", build: { status: "succeeded" } }] }),
+      "POST /v1/services/svc_9/deployments": () => json({ data: { id: "dep_3", status: "queued" } }, 202) }));
+    const { c, ready } = connect(api, TOKEN);
+    await ready;
+    expect((await call(c, "deploy", { redeploy: true, project: "my-app" })).body).toMatchObject({ deployment_id: "dep_3", redeploy_of: "dep_1", note: expect.stringMatching(/Nothing was live yet/), next_step: expect.stringMatching(/deployment_status/) });
+    expect(api.of("POST", "/v1/services/svc_9/deployments")[0]!.body).toEqual({ build_id: "bld_1" });
   });
 
   it("deployment_status and database_status wait with wait_seconds (an agent cannot sleep between calls); at most 50", async () => {

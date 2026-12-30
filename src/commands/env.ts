@@ -6,7 +6,8 @@
 //   figala env set KEY --stdin [--secret]   the value from stdin: it stays out of the process list and the shell history
 //   figala env unset KEY …
 //   figala env pull [file]                  the non-secret values into a file (default .env.figala; --force overwrites)
-//   figala env push [file]                  a dotenv file (default .env) as variables, merged; --secret marks all secret
+//   figala env push [file]                  a dotenv file (default .env) as variables, merged; --secret marks all secret;
+//                                           the names Figala sets itself (PORT, HOSTNAME, FIGALA_…) are left out, and said so
 //   --scope service|environment|project|org (default service), --env <name> for the environment scope
 //
 // Setting tells what is needed for the change to take effect: nothing, a redeploy (`figala redeploy`) or a rebuild.
@@ -21,12 +22,14 @@ export interface EnvFlags { project?: string | undefined; service?: string | und
 type Variable = { key: string; value: string | null; secret: boolean; build: boolean; runtime: boolean; updated_at: string };
 
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** The names the platform sets itself; the API refuses the whole request if one of them is in it. */
+export const RESERVED = /^(PORT|HOSTNAME|FIGALA_.*)$/;
 
 async function scopePath(ctx: Ctx, flags: EnvFlags): Promise<{ api: Api; path: string; scope: string; name: string }> {
   // Only the service scope needs a service; the others work before the first deployment (27th probe, 11-12).
   const { api, project, o } = await projectTarget(ctx, flags);
   switch (flags.scope ?? "service") {
-    case "service": { const svc = pickService(o, flags.service, ctx.link?.service_id); return { api, path: `/v1/services/${svc.id}/variables`, scope: "service", name: svc.name }; }
+    case "service": { const svc = pickService(o, flags.service, ctx.link?.service_id, "Before the first deployment set it for the whole project: add --scope project."); return { api, path: `/v1/services/${svc.id}/variables`, scope: "service", name: svc.name }; }
     case "environment": { const e = pickEnvironment(o, flags.env); return { api, path: `/v1/environments/${e.id}/variables`, scope: "environment", name: e.name }; }
     case "project": return { api, path: `/v1/projects/${project.id}/variables`, scope: "project", name: project.slug };
     case "org": {
@@ -49,13 +52,13 @@ export async function envList(ctx: Ctx, flags: EnvFlags) {
   return EXIT.ok;
 }
 
-async function put(ctx: Ctx, t: Awaited<ReturnType<typeof scopePath>>, variables: Record<string, unknown>, verb: string) {
+async function put(ctx: Ctx, t: Awaited<ReturnType<typeof scopePath>>, variables: Record<string, unknown>, verb: string, skipped: string[] = []) {
   const r = await t.api.request<Variable[]>("PUT", t.path, { body: { variables } });
   const next = requiresStep(r.body?.requires);
   const keys = Object.keys(variables);
   // The values are not echoed back: secrets must not reach the output.
-  ctx.out.result({ scope: t.scope, name: t.name, [verb]: keys, requires: r.body?.requires ?? "none", ...(next ? { next_step: next } : {}) },
-    `${verb === "set" ? "Set" : "Removed"} ${keys.join(", ")} on ${t.scope} ${t.name}.${next ? `\n${next}` : ""}`);
+  ctx.out.result({ scope: t.scope, name: t.name, [verb]: keys, ...(skipped.length ? { skipped } : {}), requires: r.body?.requires ?? "none", ...(next ? { next_step: next } : {}) },
+    `${verb === "set" ? "Set" : "Removed"} ${keys.join(", ")} on ${t.scope} ${t.name}.${skipped.length ? `\nSkipped ${skipped.join(", ")}: Figala sets ${skipped.length > 1 ? "them" : "it"} for every app.` : ""}${next ? `\n${next}` : ""}`);
   return EXIT.ok;
 }
 
@@ -141,6 +144,8 @@ export async function envPush(ctx: Ctx, file: string | undefined, flags: EnvFlag
   if (!existsSync(path)) throw new CliError(`no file ${path}`, EXIT.usage, { code: "env.file_missing" });
   const vars = parseDotenv(readFileSync(path, "utf8"));
   if (!Object.keys(vars).length) throw new CliError(`${path} has no KEY=VALUE lines`, EXIT.usage, { code: "env.file_empty" });
+  const skipped = Object.keys(vars).filter((k) => RESERVED.test(k)), rest = Object.entries(vars).filter(([k]) => !RESERVED.test(k));
+  if (!rest.length) throw new CliError(`${path} has only ${skipped.join(", ")}, which Figala sets for every app`, EXIT.usage, { code: "env.file_empty" });
   const wrap = wrapper(flags);
-  return put(ctx, await scopePath(ctx, flags), Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, wrap(v)])), "set");
+  return put(ctx, await scopePath(ctx, flags), Object.fromEntries(rest.map(([k, v]) => [k, wrap(v)])), "set", skipped);
 }

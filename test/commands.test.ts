@@ -1,6 +1,6 @@
 // The commands of the second part against a fake API: variables (secrets from stdin, never echoed), redeploy, rollback and
 // the confirmation of destructive steps, jobs with their log, domains, databases, git, templates, previews, export, mail.
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { parseDotenv } from "../src/commands/env.ts";
@@ -84,6 +84,17 @@ describe("env", () => {
     expect((await run(["env", "pull"], api)).code).toBe(2);
   });
 
+  it("push leaves out the names Figala sets itself and says so; a file with nothing else is an error", async () => {
+    const api = project({ "PUT /v1/services/svc_9/variables": () => json({ data: vars, requires: "redeploy" }) });
+    writeFileSync(join(f.dir, ".env"), "PORT=8080\nHOSTNAME=x\nFIGALA_ENVIRONMENT=dev\nMODE=prod\n");
+    const r = await run(["env", "push"], api);
+    expect(api.of("PUT", "/v1/services/svc_9/variables")[0]!.body).toEqual({ variables: { MODE: "prod" } });
+    expect(r.out).toMatchObject({ set: ["MODE"], skipped: ["PORT", "HOSTNAME", "FIGALA_ENVIRONMENT"] });
+    writeFileSync(join(f.dir, "only.env"), "PORT=8080\n");
+    expect((await run(["env", "push", "only.env"], api)).code).toBe(2);
+    expect(api.of("PUT", "/v1/services/svc_9/variables")).toHaveLength(1);
+  });
+
   it("parseDotenv: escapes and a value over several lines", () => {
     expect(parseDotenv('K="a\\nb \\"q\\""\nM="line1\nline2"\nN=plain')).toEqual({ K: 'a\nb "q"', M: "line1\nline2", N: "plain" });
   });
@@ -110,6 +121,72 @@ describe("deployments, redeploy, rollback, scale", () => {
     const r = await run(["redeploy"], api);
     expect(api.of("POST", "/v1/services/svc_9/deployments")[0]!.body).toEqual({ build_id: "bld_2" });
     expect(r.out).toMatchObject({ status: "live", deployment_id: "dep_3", redeploy_of: "dep_2" });
+  });
+
+  // Live round, 12-30: a bot (worker) went live and the CLI printed the project's address, which answers 404.
+  it("a worker has no web address: none is printed", async () => {
+    const api = project({
+      "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app", environments: [{ id: "env_9", name: "prod", kind: "production" }],
+        services: [{ id: "svc_9", name: "bot", type: "worker", primary: false, urls: [], environment_id: "env_9", live_deployment_id: "dep_2", last_deployment: { id: "dep_2", status: "live", failure: null } }] } }),
+      "GET /v1/services/svc_9/deployments": () => json({ data: [{ id: "dep_2", status: "live", build_id: "bld_2" }] }),
+      "GET /v1/deployments/dep_2": () => json({ data: { id: "dep_2", status: "live", build_id: "bld_2" } }),
+      "POST /v1/services/svc_9/deployments": () => json({ data: { id: "dep_3", status: "queued" } }, 202),
+      "GET /v1/deployments/dep_3": () => json({ data: { id: "dep_3", status: "live" } }) });
+    const r = await run(["redeploy", "--service", "bot"], api);
+    expect(r).toMatchObject({ code: 0, out: { status: "live", url: null } });
+    const t = await runText(["redeploy", "--service", "bot"], api);
+    expect(t.stdout + t.stderr).toContain("Live: bot is running (it has no web address).");
+    expect(t.stdout + t.stderr).not.toContain("my-app.figala.app");
+  });
+
+  // Live round, 12-30: after a first deployment that failed for a missing variable, `figala env set` pointed to `figala redeploy`, which answered `deployment.none`.
+  describe("redeploy with nothing live yet: the last attempt, like the button in the panel", () => {
+    const UP = { upload_id: "upl_1", upload_expires_at: new Date(Date.now() + 3600_000).toISOString() };
+    const none = (last: unknown[], source: unknown = null, extra: Record<string, Handler> = {}) => project({
+      "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app", environments: [{ id: "env_9", name: "prod", kind: "production" }],
+        services: [{ id: "svc_9", name: "web", type: "web", primary: true, urls: ["https://my-app.figala.app"], environment_id: "env_9", live_deployment_id: null, last_deployment: null }] } }),
+      "GET /v1/services/svc_9/deployments": () => json({ data: last }),
+      "GET /v1/services/svc_9": () => json({ data: { id: "svc_9", source } }),
+      "POST /v1/services/svc_9/deployments": () => json({ data: { id: "dep_3", status: "queued" } }, 202),
+      "POST /v1/services/svc_9/builds": () => json({ data: { id: "bld_3", deployment_id: "dep_3" } }, 202),
+      "GET /v1/deployments/dep_3": () => json({ data: { id: "dep_3", status: "live" } }), ...extra });
+    const failed = (x: Record<string, unknown> = {}) => ({ id: "dep_1", status: "failed", build_id: "bld_1", image_repo: "zot/x", image_digest: "sha256:1", build: { status: "succeeded", ...UP }, ...x });
+    const posts = (api: ReturnType<typeof fakeApi>) => api.calls.filter((c) => c.method === "POST").map((c) => [c.path.split("/").pop(), c.body]);
+
+    it("the finished build starts again, without a new build", async () => {
+      const api = none([failed()]), r = await run(["redeploy"], api);
+      expect(posts(api)).toEqual([["deployments", { build_id: "bld_1" }]]);
+      expect(r).toMatchObject({ code: 0, out: { status: "live", deployment_id: "dep_3", redeploy_of: "dep_1" } });
+    });
+    it("a build that failed is built again: from the repository, or from the folder while it is kept", async () => {
+      const git = none([failed({ build: { status: "failed", ...UP } })], { repo: "me/app", image: null });
+      expect((await run(["redeploy"], git)).code).toBe(0);
+      expect(posts(git)).toEqual([["builds", { source: "git", deploy: true }]]);
+      const dir = none([failed({ build: { status: "failed", ...UP } })]);
+      expect((await run(["redeploy"], dir)).code).toBe(0);
+      expect(posts(dir)).toEqual([["builds", { upload_id: "upl_1", deploy: true }]]);
+      const gone = none([failed({ build: { status: "failed", upload_id: "upl_1", upload_expires_at: "2020-01-01T00:00:00Z" } })]), r = await run(["redeploy"], gone);
+      expect(r).toMatchObject({ code: 1, out: { error: { code: "deployment.not_redeployable", next_step: expect.stringMatching(/figala deploy/) } } });
+      expect(posts(gone)).toEqual([]);
+    });
+    it("a ready image: the one in the settings is looked up again, a given one is sent as it was", async () => {
+      const set = none([failed({ build_id: null, build: null })], { repo: null, image: "docker.io/x/y:1" });
+      await run(["redeploy"], set);
+      expect(posts(set)).toEqual([["deployments", {}]]);
+      const given = none([failed({ build_id: null, build: null })]);
+      await run(["redeploy"], given);
+      expect(posts(given)).toEqual([["deployments", { image: "zot/x@sha256:1" }]]);
+    });
+    it("nothing was deployed yet, or the first build still runs: says what to do, sends nothing", async () => {
+      const empty = none([]);
+      expect((await run(["redeploy"], empty)).out).toMatchObject({ error: { code: "deployment.none", next_step: expect.stringMatching(/figala deploy/) } });
+      const busy = none([failed({ status: "building", build: { status: "running", ...UP } })]);
+      expect((await run(["redeploy"], busy)).out).toMatchObject({ error: { code: "deployment.in_progress", deployment_id: "dep_1", next_step: expect.stringMatching(/figala status/) } });
+      expect([...posts(empty), ...posts(busy)]).toEqual([]);
+      const starting = none([failed({ status: "starting" })]);
+      expect((await run(["redeploy"], starting)).code).toBe(0);
+      expect(posts(starting)).toEqual([["deployments", { build_id: "bld_1" }]]);
+    });
   });
 
   it("rollback: an agent without --yes gets exit 2 and asks the user; with --yes it goes to the previous live one", async () => {
@@ -261,7 +338,7 @@ describe("db", () => {
     expect(e.code).toBe(0);
     expect(api.of("PUT", "/v1/environments/env_9/variables")).toHaveLength(1);
     const s = await run(["env", "set", "MODE=prod"], api);
-    expect(s.out.error).toMatchObject({ code: "service.not_found" });
+    expect(s.out.error).toMatchObject({ code: "service.not_found", next_step: expect.stringContaining("--scope project") });
   });
 
   it("create: still creating after the timeout is exit 1, retryable, with the next step", async () => {
@@ -329,6 +406,13 @@ describe("db", () => {
 });
 
 describe("git, templates, previews, export, mail", () => {
+  // Our template pages give this command to people without a project (found 12-29: it stopped with project.unknown).
+  const LIST = { "GET /v1/templates": () => json({ data: [{ id: "umami", deploy: "direct" }, { id: "nextjs", deploy: "repository" }] }) };
+  const none = (extra: Record<string, Handler> = {}) => fakeApi({ "GET /v1/projects": () => json({ data: [], next_cursor: null }), "GET /v1/me": () => json({ data: { organization: { id: "org_1", plan_kind: "per_project" } } }), ...LIST,
+    "POST /v1/projects": (c) => json({ data: { id: "prj_n", slug: (c.body as { slug: string }).slug, name: "x", plan: "free" } }, 201),
+    "POST /v1/templates/umami/deploy": () => json({ data: { template: "umami", mode: "direct", deployments: [{ deployment_id: "dep_1", service_id: "svc_1" }] } }, 202), ...extra });
+  const LINK = () => join(f.dir, ".figala", "project.json");
+
   it("git connect: a repository outside the installation gives the install link", async () => {
     const api = project({ "PUT /v1/services/svc_9/source": () => json({ error: { code: "source.repo_not_found", message: "Not in the installation.",
       github_connect_url: "https://figala.dev/api/github/setup?org=org_1", next_step: "The user installs the app: give them github_connect_url." } }, 404) });
@@ -336,6 +420,49 @@ describe("git, templates, previews, export, mail", () => {
     expect(r.code).toBe(1);
     expect(r.stderr).toContain("github connect: https://figala.dev/api/github/setup?org=org_1");
     expect(api.calls.at(-1)!.body).toEqual({ provider: "github", repo: "acme/shop" });
+  });
+  it("git connect: connects the service and builds it right away; --no-deploy only connects", async () => {
+    const ok = { "PUT /v1/services/svc_9/source": () => json({ data: { provider: "github", repo: "acme/shop", branch: "main", private: true } }), "POST /v1/services/svc_9/builds": () => json({ data: { id: "bld_1", deployment_id: "dep_9" } }, 202) };
+    const api = project(ok), r = await run(["git", "connect", "acme/shop", "--branch", "main"], api);
+    expect(r.code).toBe(0);
+    expect(api.of("PUT", "/v1/services/svc_9/source")[0]!.body).toEqual({ provider: "github", repo: "acme/shop", branch: "main" });
+    expect(api.of("POST", "/v1/services/svc_9/builds")[0]!.body).toEqual({ source: "git", deploy: true });
+    expect(r.out).toMatchObject({ service: { name: "web" }, repo: "acme/shop", build_id: "bld_1", deployment_id: "dep_9", next_step: expect.stringContaining("`figala status`") });
+    const csak = project(ok), n = await run(["git", "connect", "acme/shop", "--no-deploy"], csak);
+    expect([n.code, csak.of("POST", "/v1/services/svc_9/builds").length]).toEqual([0, 0]);
+    const bukott = project({ ...ok, "POST /v1/services/svc_9/builds": () => json({ error: { code: "payment_required", message: "The invoice is open", checkout_url: "https://figala.dev/x" } }, 402) }), b = await run(["git", "connect", "acme/shop"], bukott);
+    expect(b.code).not.toBe(0);
+    expect(b.out.error).toMatchObject({ checkout_url: "https://figala.dev/x", connected: { repo: "acme/shop" }, message: expect.stringContaining("is connected to acme/shop, but the build did not start") });
+  });
+
+  // 2026-12-29: a new user's first command stopped with "no project for this folder", or "no service yet".
+  const REPOS = (repok: string[]) => ({ "GET /v1/orgs/org_1/repositories": () => json({ data: { repositories: repok.map((full_name) => ({ full_name })), installations: [{ account: "acme", reachable: true }], github_connect_url: "https://figala.dev/api/github/setup?org=org_1" } }) });
+  const BE = { "POST /v1/projects/prj_n/repository": () => json({ data: { repository: "acme/shop", branch: "main", builds: [{ build_id: "bld_1", service_id: "svc_1", deployment_id: "dep_1" }] } }, 202) };
+  it("git connect without a project creates it from the repository; in a clone of it the folder is linked", async () => {
+    rmSync(join(f.dir, "figala.toml")); mkdirSync(join(f.dir, ".git"), { recursive: true }); writeFileSync(join(f.dir, ".git", "config"), '[remote "origin"]\n\turl = git@github.com:Acme/shop.git\n'); writeFileSync(join(f.dir, "index.js"), "");
+    const api = none({ ...REPOS(["acme/shop"]), ...BE }), r = await run(["git", "connect", "acme/shop"], api);
+    expect(r.code, r.stdout + r.stderr).toBe(0);
+    expect(api.of("POST", "/v1/projects")[0]!.body).toEqual({ name: "shop", slug: "shop", plan: "free" });
+    expect(api.of("POST", "/v1/projects/prj_n/repository")[0]!.body).toEqual({ repository: "acme/shop" });
+    expect(r.out).toMatchObject({ created_project: { slug: "shop" }, next_step: expect.stringContaining("`figala status`") });
+    expect(JSON.parse(readFileSync(LINK(), "utf8")).project_id).toBe("prj_n");
+  });
+  it("git connect without a project: nothing is created until Figala sees the repository; a folder of other code is not linked", async () => {
+    rmSync(join(f.dir, "figala.toml")); writeFileSync(join(f.dir, "index.js"), "");
+    const api = none({ ...REPOS([]), ...BE }), r = await run(["git", "connect", "acme/shop"], api);
+    expect(r.out.error).toMatchObject({ code: "source.repo_not_found", github_connect_url: "https://figala.dev/api/github/setup?org=org_1" });
+    expect(api.of("POST", "/v1/projects")).toHaveLength(0);
+    const jo = await run(["git", "connect", "acme/shop"], none({ ...REPOS(["Acme/Shop"]), ...BE }));
+    expect(jo.out.next_step).toContain("`figala status --project shop`");
+    expect(existsSync(LINK())).toBe(false);
+  });
+  it("git connect in a project without a service: the repository brings it; an unknown --project is an error, not a new project", async () => {
+    const ures = { "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "x", environments: [], services: [] } }), "POST /v1/projects/prj_9/repository": () => json({ data: { repository: "acme/shop", branch: "main", builds: [] } }, 202) };
+    const api = project(ures), r = await run(["git", "connect", "acme/shop", "--branch", "main"], api);
+    expect([r.code, api.of("POST", "/v1/projects/prj_9/repository")[0]!.body]).toEqual([0, { repository: "acme/shop", branch: "main" }]);
+    expect((await run(["git", "connect", "acme/shop", "--no-deploy"], project(ures))).out.error.next_step).toContain("Leave out --no-deploy");
+    const elirt = none(BE), e = await run(["git", "connect", "acme/shop", "--project", "elirt"], elirt);
+    expect([e.out.error.code, elirt.of("POST", "/v1/projects").length]).toEqual(["project.not_found", 0]);
   });
 
   it("templates deploy creates a private repository in the project", async () => {
@@ -354,13 +481,6 @@ describe("git, templates, previews, export, mail", () => {
     expect(r.out.deployments).toEqual([{ deployment_id: "dep_1", service_id: "svc_1" }]);
     expect(r.out.next_step).toMatch(/figala status/);
   });
-
-  // Our template pages give this command to people without a project (found 12-29: it stopped with project.unknown).
-  const LIST = { "GET /v1/templates": () => json({ data: [{ id: "umami", deploy: "direct" }, { id: "nextjs", deploy: "repository" }] }) };
-  const none = (extra: Record<string, Handler> = {}) => fakeApi({ "GET /v1/projects": () => json({ data: [], next_cursor: null }), "GET /v1/me": () => json({ data: { organization: { id: "org_1", plan_kind: "per_project" } } }), ...LIST,
-    "POST /v1/projects": (c) => json({ data: { id: "prj_n", slug: (c.body as { slug: string }).slug, name: "x", plan: "free" } }, 201),
-    "POST /v1/templates/umami/deploy": () => json({ data: { template: "umami", mode: "direct", deployments: [{ deployment_id: "dep_1", service_id: "svc_1" }] } }, 202), ...extra });
-  const LINK = () => join(f.dir, ".figala", "project.json");
 
   it("templates deploy in an empty folder: creates the project, links the folder, deploys", async () => {
     for (const n of readdirSync(f.dir)) rmSync(join(f.dir, n), { recursive: true });

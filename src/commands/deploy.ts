@@ -8,37 +8,54 @@
 // - A service with `image` in figala.toml runs that ready image: nothing is uploaded or built.
 // - Not signed in: a deployment before sign-in (sandbox, 03. fejezet 3.16) for one hour. figala.toml applies here too, within
 //   the limits (one service, one Postgres, variables); what is left out comes back in config.warnings. Only the person who
-//   claims it can see the app: `figala claim` prints the link for the user. A second `figala deploy` in the folder reuses it.
+//   claims it can see the app: the result carries claim_url for the user, asked for when the app is live (the link works for
+//   15 minutes). A second `figala deploy` in the folder reuses the app and the link; after the claim it asks for sign-in and
+//   then goes to the claimed project (sandbox.ts).
 // - On failure the result carries the platform's explanation (cause, evidence, fix) and exits with 1.
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { Api } from "../api.ts";
-import { removeSandbox, writeLink, writeSandbox } from "../config.ts";
-import { type Ctx, defaultPlan, locateProject, overview, pickEnvironment, pickService, readToml, tomlProject } from "../context.ts";
+import { writeLink, writeSandbox } from "../config.ts";
+import { type Ctx, defaultPlan, locateProject, needLogin, overview, pickEnvironment, pickService, readToml, serviceUrl, tomlProject } from "../context.ts";
 import { suggestProjectName } from "../detect.ts";
+import { notSet, publicNames, setHint } from "../env-files.ts";
+import { firstAnswer } from "../first-answer.ts";
 import { agentName, CliError, EXIT } from "../output.ts";
 import { checkFolder, packFolder } from "../pack.ts";
+import { claimedError, claimPart, clock, sandboxState } from "../sandbox.ts";
 
 export interface DeployFlags { dir?: string | undefined; project?: string | undefined; service?: string | undefined; plan?: string | undefined; env?: string | undefined; wait: boolean; timeoutSec: number }
 
 const size = (b: number) => b < 1024 ? `${b} B` : b < 1024 * 1024 ? `${Math.round(b / 1024)} KB` : `${(b / 1024 / 1024).toFixed(1)} MB`;
 const TERMINAL = new Set(["live", "failed", "cancelled", "superseded", "rolled_back"]);
 
-/** Polls the deployment until it ends; status changes go to stderr. */
+/** An app that listens on localhost or on another port never answers: this long after the platform said so, an agent stops waiting. */
+const HINT_HOLDS_MS = 20_000;
+
+/**
+ * Polls the deployment until it ends; status changes go to stderr, and so does the platform's hint about an app that does not
+ * answer yet. A person at a terminal and a CI job wait on (the deployment may still go live); an agent gets the hint and acts on it.
+ */
 export async function waitDeployment(ctx: Ctx, api: Api, id: string, timeoutSec: number) {
   const until = Date.now() + timeoutSec * 1000;
-  let last = "";
+  let last = "", said = "", since = 0;
+  const agent = !ctx.interactive && !ctx.env.CI;
   for (;;) {
     const d = (await api.request<any>("GET", `/v1/deployments/${id}`)).data;
     if (d?.status !== last) { last = d?.status; ctx.out.info(`deployment ${id}: ${last}${d?.reason && !TERMINAL.has(last) ? ` (${d.reason})` : ""}`); }
     if (TERMINAL.has(d?.status)) return d;
+    const h = d?.status === "starting" ? d.hint : null;
+    if (h && h.message !== said) { said = h.message; since = Date.now(); ctx.out.warn([h.message, h.fix?.[0]].filter(Boolean).join(" ")); }
+    if (agent && h?.code === "start.not_reachable" && Date.now() - since >= HINT_HOLDS_MS) return { ...d, not_answering: true };
     if (Date.now() > until) return { ...d, timed_out: true };
     await ctx.sleep(3000);
   }
 }
 
 type Applied = { applied: true; changes: string[]; warnings: string[]; deployments: Array<{ deployment_id: string; service_id: string }>; image_errors: Array<{ service_id: string; code: string; message: string }> };
-type Run = { upload?: { id: string; sha256: string; bytes: number; files: number }; build_id: string | null; deployment_id: string; cold: string | null };
+type Run = { upload?: { id: string; sha256: string; bytes: number; files: number }; build_id: string | null; deployment_id: string; cold: string | null;
+  /** Public variables of the left-out .env files that are not on the platform: the built page has no value for them. */
+  variables_not_set?: string[] };
 
 /**
  * The `image` key of the service in the folder's figala.toml: such a service runs a ready image, there is nothing to build.
@@ -56,9 +73,9 @@ function tomlImage(dir: string, service: string, sandbox: boolean): string | nul
 const runsReadyImage = (dir: string) => Object.values((readToml(dir) as { services?: Record<string, { image?: unknown }> } | null)?.services ?? {}).some((s) => typeof s?.image === "string");
 
 /** Runs the service: the ready image of figala.toml (deployed by the config, or again on request), or the uploaded folder. */
-async function run(ctx: Ctx, api: Api, dir: string, svc: { id: string; name: string }, config: Applied | null, sandbox = false): Promise<Run> {
+async function run(ctx: Ctx, api: Api, dir: string, projectId: string, svc: { id: string; name: string; environment_id?: string }, config: Applied | null, sandbox = false): Promise<Run> {
   const image = config ? tomlImage(dir, svc.name, sandbox) : null;
-  if (!image) return uploadAndBuild(ctx, api, dir, svc.id);
+  if (!image) return uploadAndBuild(ctx, api, dir, svc.id, [`/v1/services/${svc.id}/variables`, ...(svc.environment_id ? [`/v1/environments/${svc.environment_id}/variables`] : []), ...(sandbox ? [] : [`/v1/projects/${projectId}/variables`])]);
   const err = config!.image_errors.find((e) => e.service_id === svc.id);
   if (err) throw new CliError(err.message, EXIT.error, { code: err.code, service: svc.name, image });
   ctx.out.info(`${svc.name} runs the image ${image}: no build, the folder is not uploaded`);
@@ -67,32 +84,46 @@ async function run(ctx: Ctx, api: Api, dir: string, svc: { id: string; name: str
   return { build_id: null, deployment_id: id, cold: null };
 }
 
-async function uploadAndBuild(ctx: Ctx, api: Api, dir: string, serviceId: string): Promise<Run> {
+async function uploadAndBuild(ctx: Ctx, api: Api, dir: string, serviceId: string, scopes: string[]): Promise<Run> {
   const packed = await packFolder(dir);
   try {
     if (packed.skipped.env.length) ctx.out.info(`left out (secrets stay on this machine): ${packed.skipped.env.join(", ")}`);
+    const missing = await notSet(api, publicNames(dir, packed.skipped.env), scopes);
+    if (missing.length) ctx.out.warn(`the browser code reads these variables, and they are not set on Figala, so this build has no value for them: ${missing.join(", ")}`);
     if (packed.skipped.symlinks.length) ctx.out.warn(`symbolic links are not uploaded: ${packed.skipped.symlinks.slice(0, 5).join(", ")}${packed.skipped.symlinks.length > 5 ? " …" : ""}`);
     ctx.out.info(`uploading ${packed.files} files (${size(packed.bytes)})…`);
     const up = (await api.request<any>("POST", `/v1/services/${serviceId}/uploads`, { raw: readFileSync(packed.file), contentType: "application/gzip" })).data;
     const b = (await api.request<any>("POST", `/v1/services/${serviceId}/builds`, { body: { upload_id: up.id, deploy: true } })).data;
-    return { upload: { id: up.id, sha256: packed.sha256, bytes: packed.bytes, files: packed.files }, build_id: b.id as string, deployment_id: b.deployment_id as string, cold: b.cold_start ?? null };
+    return { upload: { id: up.id, sha256: packed.sha256, bytes: packed.bytes, files: packed.files }, build_id: b.id as string, deployment_id: b.deployment_id as string, cold: b.cold_start ?? null,
+      ...(missing.length ? { variables_not_set: missing } : {}) };
   } finally {
     rmSync(packed.dir, { recursive: true, force: true });
   }
 }
 
-export async function finish(ctx: Ctx, api: Api, r: { build_id: string | null; deployment_id: string }, flags: Pick<DeployFlags, "wait" | "timeoutSec">, extra: Record<string, unknown>) {
+export async function finish(ctx: Ctx, api: Api, r: { build_id: string | null; deployment_id: string; variables_not_set?: string[] }, flags: Pick<DeployFlags, "wait" | "timeoutSec">, extra: Record<string, unknown>) {
+  const sandbox = extra.sandbox as { id: string; expires_at?: string } | undefined;
   if (!flags.wait) {
-    ctx.out.result({ status: "queued", ...r, ...extra, next_step: `Follow it: figala status${r.build_id ? `, or figala logs --build ${r.build_id}` : ""}.` }, `Deployment ${r.deployment_id} queued.`);
+    const claim = sandbox ? await claimPart(ctx, api, sandbox) : null;
+    ctx.out.result({ status: "queued", ...r, ...extra, ...claim?.data, next_step: `Follow it: figala status${r.build_id ? `, or figala logs --build ${r.build_id}` : ""}.${claim ? ` ${claim.say}` : ""}` },
+      [`Deployment ${r.deployment_id} queued.`, ...(claim?.text ?? [])].join("\n"));
     return EXIT.ok;
   }
   const d = await waitDeployment(ctx, api, r.deployment_id, flags.timeoutSec);
   if (d.status === "live") {
-    const sandbox = extra.sandbox as { claimed: boolean; expires_at?: string } | undefined;
-    // For people the text has to say it too: without the claim nobody can open the address, and the app is deleted.
-    ctx.out.result({ status: "live", ...r, ...extra }, [`Live: ${extra.url ?? ""}`.trim(),
-      ...(sandbox?.claimed === false ? [`It is not in an account yet: nobody can open it, and it is deleted ${sandbox.expires_at ? `at ${sandbox.expires_at}` : "within the hour"}. To keep it, run: figala claim`] : [])].join("\n"));
+    const unset = r.variables_not_set?.length ? `The page was built without ${r.variables_not_set.join(", ")}. ${setHint(r.variables_not_set, !sandbox, (extra.service as { name?: string } | undefined)?.name)}, then deploy again.` : null;
+    // Before sign-in the address alone is a dead end: nobody can open it, and the app is deleted. The last line is what the user does.
+    const claim = sandbox ? await claimPart(ctx, api, sandbox) : null;
+    // Before sign-in only the person who claims the app can open it.
+    const answer = sandbox ? null : await firstAnswer(extra.url as string | null | undefined, ctx.fetch, ctx.sleep);
+    const next = [unset, answer && answer.status !== 404 ? answer.fix : null, claim ? `${claim.say} For a new link run \`figala claim\`.` : null].filter(Boolean).join(" ");
+    ctx.out.result({ status: "live", ...r, ...extra, ...(d.hint ? { hint: d.hint } : {}), ...(answer ? { first_answer: answer } : {}), ...claim?.data, ...(next ? { next_step: next } : {}) },
+      [extra.url ? `Live: ${extra.url}` : `Live: ${(extra.service as { name?: string } | undefined)?.name ?? "the service"} is running (it has no web address).`, ...(d.hint ? [`${d.hint.message} ${d.hint.fix[0]}`] : []), ...(answer ? [`${answer.message} ${answer.fix}`] : []), ...(unset ? [unset] : []), ...(claim?.text ?? [])].join("\n"));
     return EXIT.ok;
+  }
+  if (d.not_answering) {
+    throw new CliError(d.hint.message, EXIT.error, { code: "deploy.not_answering", ...r, ...extra, status: d.status, hint: d.hint,
+      next_step: `${d.hint.fix[0]} Then deploy again: the new deployment replaces this one. (This one keeps trying for a few more minutes: \`figala status\`.)` });
   }
   if (d.timed_out) {
     throw new CliError(`the deployment is still ${d.status} after ${flags.timeoutSec} s`, EXIT.error,
@@ -108,13 +139,13 @@ export async function finish(ctx: Ctx, api: Api, r: { build_id: string | null; d
 }
 
 async function deployAsSandbox(ctx: Ctx, dir: string, flags: Omit<DeployFlags, "wait" | "timeoutSec">): Promise<Started> {
+  // The token works only while the app is not claimed; after a claim the user signs in instead. A folder that already belongs
+  // to a project in an account needs sign-in too: a throwaway app next to it would become a second project.
+  await sandboxState(ctx);
+  if (ctx.link?.claimed) throw claimedError();
+  if (ctx.link && (ctx.link.api ?? ctx.apiBase) === ctx.apiBase) throw needLogin("this folder belongs to a project in a Figala account; deploying to it needs sign-in");
   let s = ctx.sandbox && new Date(ctx.sandbox.expires_at).getTime() > Date.now() + 60_000 ? ctx.sandbox : null;
   let api = s ? ctx.sandboxApi() : null;
-  if (s && api) {
-    // The token works only while the deployment is not claimed; after a claim the user signs in instead.
-    const st = (await api.request<any>("GET", `/v1/sandbox/deployments/${s.id}`, { allow: [401, 404] })).data;
-    if (st?.status !== "active") { removeSandbox(ctx.root); s = null; api = null; if (st?.status === "claimed") throw claimedError(); }
-  }
   if (!s || !api) {
     const anon = new Api({ base: ctx.apiBase, auth: { kind: "none" }, userAgent: ctx.userAgent, fetch: ctx.fetch });
     let created;
@@ -134,14 +165,10 @@ async function deployAsSandbox(ctx: Ctx, dir: string, flags: Omit<DeployFlags, "
   }
   // figala.toml applies here too (database, variables, Dockerfile, health): the sandbox token may write its own project.
   const config = await applyToml(ctx, api, dir, s.project_id);
-  const svc = config ? pickService(await overview(api, s.project_id), flags.service, s.service_id) : { id: s.service_id, name: "web" };
-  const r = await run(ctx, api, dir, svc, config, true);
-  return { api, r, extra: { url: s.url, ...configOut(config), sandbox: { id: s.id, expires_at: s.expires_at, claimed: false },
-    next_step: "Nobody can see the app until it is claimed: run `figala claim` and give the user the claim_url." } as Record<string, unknown> };
+  const svc = config ? pickService(await overview(api, s.project_id), flags.service, s.service_id) : { id: s.service_id, name: "web", environment_id: s.environment_id };
+  const r = await run(ctx, api, dir, s.project_id, svc, config, true);
+  return { api, r, extra: { service: { id: svc.id, name: svc.name }, url: s.url, ...configOut(config), sandbox: { id: s.id, expires_at: s.expires_at, claimed: false } } };
 }
-
-export const claimedError = () => new CliError("this folder's deployment was claimed; the sandbox token no longer works", EXIT.login,
-  { code: "sandbox.claimed", next_step: "Sign in to continue: run `figala login` and give the user the link it prints, then deploy again." });
 
 const configOut = (c: Applied | null) => c ? { config: { applied: true, changes: c.changes, warnings: c.warnings } } : {};
 
@@ -162,17 +189,25 @@ export async function startDeploy(ctx: Ctx, flags: Omit<DeployFlags, "wait" | "t
   if (signed.auth.kind === "sandbox") return deployWithSandboxToken(ctx, signed, dir, flags);
   if (signed.auth.kind === "none") return deployAsSandbox(ctx, dir, flags);
 
+  // Deployed before sign-in and claimed since: that project is the folder's, never a second one next to it.
+  const before = ctx.link ? "none" : await sandboxState(ctx);
   // The project: --project, the linked project, figala.toml, else one named after the folder (created when missing).
   const key = flags.project ?? ctx.link?.project_id ?? tomlProject(dir) ?? suggestProjectName(basename(dir));
   if (!key) throw new CliError("cannot derive a project name from the folder", EXIT.usage, { next_step: "Pass --project <name>." });
   const found = await locateProject(signed, key);
   let api = found?.api ?? signed;
   let p = found?.project ?? null;
+  let note: string | null = null;
   if (!p) {
-    if (/^[0-9A-Z]{26}$/.test(key)) throw new CliError(`no project ${key} in your organizations`, EXIT.error, { code: "project.not_found" });
+    if (key === ctx.link?.project_id || /^[0-9A-Z]{26}$/.test(key)) {
+      throw new CliError(ctx.link?.claimed ? "this folder's app was claimed into another account" : `no project ${key} in your organizations`, EXIT.error, { code: "project.not_found",
+        next_step: "Sign in with the account that has this project (`figala logout`, then `figala login`), or pass --project <name> to deploy the folder as a separate project." });
+    }
+    if (ctx.link?.claimed) await askSecond(ctx, signed, key);
     const plan = flags.plan ?? await defaultPlan(api);
     const made = await api.request<any>("POST", "/v1/projects", { body: { name: key, slug: key, plan } });
     p = made.data;
+    if (before === "active") ctx.out.warn(note = `${ctx.sandbox!.url} was deployed before sign-in and stays a separate app: it is deleted at ${clock(ctx.sandbox!.expires_at)}, and claiming it now would add it as another project`);
     ctx.out.info(`created project ${key} (${made.data?.plan ?? plan})`);
     // D97: a fizetős csomag előfizetés nélkül ingyenesként jön létre; a telepítés megy, a pénztár linkje a projektre szól.
     if (made.data?.payment_required) ctx.out.info(`${plan} needs a subscription: the project runs on the free plan now; the checkout moves it to ${plan}: ${made.data.checkout_url}`);
@@ -188,8 +223,21 @@ export async function startDeploy(ctx: Ctx, flags: Omit<DeployFlags, "wait" | "t
   const env = flags.env ? pickEnvironment(o, flags.env) : null;
   const svc = env ? pickService({ ...o, services: o.services.filter((s) => s.environment_id === env.id) }, flags.service)
     : pickService(o, flags.service, ctx.link?.service_id);
-  const r = await run(ctx, api, dir, svc, config);
-  return { api, r, extra: { project: { id: o.id, slug: o.slug }, service: { id: svc.id, name: svc.name }, url: svc.urls[0] ?? o.url, ...configOut(config) } };
+  const r = await run(ctx, api, dir, o.id, svc, config);
+  return { api, r, extra: { project: { id: o.id, slug: o.slug }, service: { id: svc.id, name: svc.name }, url: serviceUrl(svc, o.url), ...configOut(config), ...(note ? { note } : {}) } };
+}
+
+/**
+ * --project with a new name right after a claim: usually the agent wants the claimed app under that name, and a second
+ * project would leave the claimed one behind. It asks once; the same command again makes the second project.
+ */
+async function askSecond(ctx: Ctx, api: Api, name: string) {
+  const { claimed: _, ...link } = ctx.link!;
+  const mine = await locateProject(api, link.project_id);
+  writeLink(ctx.root, link);
+  if (!mine) return;
+  throw new CliError(`this folder's app is already the project ${mine.project.slug}: it was deployed before sign-in and claimed`, EXIT.usage, { code: "project.already_claimed", project: mine.project.slug, url: mine.project.url,
+    next_step: `Run \`figala deploy\` without --project to update it; \`figala rename ${name}\` gives it that name. For a second, separate project run the same command again.` });
 }
 
 /** The folder's figala.toml onto the project before the build (05. fejezet 5.6); null when the folder has none. */
@@ -208,10 +256,10 @@ async function deployWithSandboxToken(ctx: Ctx, api: Api, dir: string, flags: Om
   const me = (await api.request<any>("GET", "/v1/me")).data;
   const projectId = me?.auth?.project_ids?.[0];
   if (!projectId) throw claimedError();
+  const id = String(me.auth.token_id ?? "").replace(/^sandbox:/, "");
   const config = await applyToml(ctx, api, dir, projectId);
   const o = await overview(api, projectId);
   const svc = pickService(o, flags.service);
-  const r = await run(ctx, api, dir, svc, config, true);
-  return { api, r, extra: { url: svc.urls[0] ?? o.url, ...configOut(config), sandbox: { project_id: projectId, claimed: false },
-    next_step: "Nobody can see the app until it is claimed: run `figala claim` and give the user the claim_url." } };
+  const r = await run(ctx, api, dir, projectId, svc, config, true);
+  return { api, r, extra: { service: { id: svc.id, name: svc.name }, url: serviceUrl(svc, o.url), ...configOut(config), sandbox: { id, project_id: projectId, claimed: false } } };
 }

@@ -6,6 +6,19 @@ import { CliError, EXIT } from "./output.ts";
 export type AuthKind = "oauth" | "api_token" | "sandbox" | "none";
 export interface Auth { kind: AuthKind; bearer?: string; org?: string | null; refresh?: () => Promise<string | null> }
 
+/**
+ * A request that got no answer. Behind a proxy the reason is usually Node.js: fetch reads HTTPS_PROXY only with
+ * NODE_USE_ENV_PROXY=1 (Node.js 22.21 and 24.0 or newer; https://nodejs.org/api/cli.html). Bun, in the single-file binary, reads it alone.
+ */
+export function unreachable(host: string, e: unknown, env: NodeJS.ProcessEnv = process.env): CliError {
+  const cause = (e as { cause?: { code?: string } })?.cause?.code;
+  const proxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"].find((k) => env[k]);
+  return new CliError(`cannot reach ${host}: ${(e as Error)?.message ?? e}${cause ? ` (${cause})` : ""}`, EXIT.error, { code: "network.unreachable", retryable: true,
+    next_step: proxy && env.NODE_USE_ENV_PROXY !== "1" && !process.versions.bun
+      ? `${proxy} is set, and Node.js uses it only with NODE_USE_ENV_PROXY=1 (Node.js 22.21, 24 or newer): set that variable too (for \`figala mcp\`: in the server's env), then retry.`
+      : "Check the network. In a sandbox or behind a firewall allow outgoing HTTPS to api.figala.dev and figala.dev (an agent asks the user for network access), then retry." });
+}
+
 export interface ApiOptions { base: string; auth: Auth; userAgent: string; fetch?: typeof fetch }
 
 export interface RequestOptions {
@@ -41,7 +54,7 @@ export class Api {
         // Cast: under the DOM types (the panel typechecks this file too) a Uint8Array is not always a body type; at runtime it is.
         return await this.fetch(url, { method, headers, ...(body !== undefined ? { body: body as NonNullable<RequestInit["body"]> } : {}), redirect: "manual" });
       } catch (e) {
-        throw new CliError(`cannot reach ${url.host}: ${(e as Error).message}`, EXIT.error, { code: "network.unreachable", retryable: true });
+        throw unreachable(url.host, e);
       }
     };
     let res = await send(this.auth.bearer);

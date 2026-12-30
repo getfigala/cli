@@ -8,10 +8,11 @@
 //   figala claim --status   the state only (active, claimed, expired, …)
 //   figala claim --wait     a new link, then waits until the user claimed it (or the link expired)
 import { Api } from "../api.ts";
-import { removeSandbox, writeLink } from "../config.ts";
+import { removeSandbox } from "../config.ts";
 import type { Ctx } from "../context.ts";
 import { openBrowser } from "../login.ts";
 import { CliError, EXIT } from "../output.ts";
+import { claimedError, expiredError, linkClaimed, newClaim } from "../sandbox.ts";
 
 const noSandbox = () => new CliError("this folder has no deployment made before sign-in", EXIT.usage,
   { code: "sandbox.none", next_step: "Deploy first: `figala deploy` works without an account and prints the URL." });
@@ -26,7 +27,7 @@ async function sandboxTarget(ctx: Ctx): Promise<{ id: string; api: Api; projectI
     return { id: tid.slice("sandbox:".length), api: env, projectId: me?.auth?.project_ids?.[0] ?? null };
   }
   const api = ctx.sandboxApi();
-  if (!ctx.sandbox || !api) throw noSandbox();
+  if (!ctx.sandbox || !api) throw ctx.link?.claimed ? claimedError() : noSandbox();
   return { id: ctx.sandbox.id, api, projectId: ctx.sandbox.project_id };
 }
 
@@ -35,38 +36,36 @@ export async function claimStatus(ctx: Ctx) {
   const r = await t.api.request<any>("GET", `/v1/sandbox/deployments/${t.id}`, { allow: [401, 404] });
   if (r.status === 401 || r.status === 404) {
     removeSandbox(ctx.root);
-    throw new CliError("the deployment expired or was removed", EXIT.error, { code: "sandbox.expired", next_step: "Deploy again: `figala deploy`." });
+    throw expiredError();
   }
   return { id: t.id, projectId: t.projectId, ...r.data } as { id: string; projectId: string | null; status: string; url?: string; expires_at?: string; next_step?: string };
-}
-
-/** After the claim: keep the project link for the signed-in CLI and drop the sandbox token. */
-function afterClaim(ctx: Ctx, projectId: string | null) {
-  if (projectId) writeLink(ctx.root, { project_id: projectId, api: ctx.apiBase });
-  removeSandbox(ctx.root);
 }
 
 export async function claim(ctx: Ctx, flags: { status: boolean; wait: boolean; timeoutSec: number; noBrowser: boolean }) {
   if (flags.status) {
     const s = await claimStatus(ctx);
-    if (s.status === "claimed") afterClaim(ctx, s.projectId);
+    if (s.status === "claimed") linkClaimed(ctx, s.projectId);
+    if (s.status === "expired") removeSandbox(ctx.root);
     ctx.out.result({ id: s.id, status: s.status, ...(s.url ? { url: s.url } : {}), ...(s.expires_at ? { expires_at: s.expires_at } : {}),
-      ...(s.status === "claimed" ? { next_step: "Sign in to continue: `figala login`; the next deploy goes to the same project." } : {}) },
+      ...(s.status === "claimed" ? { next_step: "Sign in to continue: `figala login`; the next deploy goes to the same project." }
+        : s.status === "expired" ? { next_step: expiredError().data!.next_step } : {}) },
       `Status: ${s.status}`);
     return EXIT.ok;
   }
   const t = await sandboxTarget(ctx);
   let c;
   try {
-    c = (await t.api.request<any>("POST", `/v1/sandbox/deployments/${t.id}/claim`)).data;
+    c = await newClaim(ctx, t.api, t.id);
   } catch (e) {
     if (e instanceof CliError && e.exit === EXIT.login) {
-      // The token stopped working: either claimed or expired. The status call still answers for a claimed one.
-      const s = await claimStatus(ctx).catch(() => null);
-      if (s?.status === "claimed") {
-        afterClaim(ctx, s.projectId);
-        throw new CliError("the deployment is already claimed", EXIT.login, { code: "sandbox.claimed", next_step: "Sign in to continue: `figala login`." });
+      // The token stopped working: claimed or expired. The status call still answers, and signing in helps only after a claim.
+      const s = await claimStatus(ctx);
+      if (s.status === "claimed") {
+        linkClaimed(ctx, s.projectId);
+        throw new CliError("the deployment is already claimed", EXIT.login, { code: "sandbox.claimed", next_step: "Sign in to continue: `figala login`; the next deploy goes to the same project." });
       }
+      removeSandbox(ctx.root);
+      throw expiredError();
     }
     throw e;
   }
@@ -84,12 +83,12 @@ export async function claim(ctx: Ctx, flags: { status: boolean; wait: boolean; t
     await ctx.sleep(every);
     const s = await claimStatus(ctx);
     if (s.status === "claimed") {
-      afterClaim(ctx, s.projectId);
+      linkClaimed(ctx, s.projectId);
       ctx.out.result({ status: "claimed", id: t.id, project_id: s.projectId, next_step: "Sign in to continue: `figala login`; the next deploy goes to the same project." },
         "Claimed. Sign in with `figala login` to keep deploying.");
       return EXIT.ok;
     }
-    if (s.status !== "active") throw new CliError(`the deployment is ${s.status}`, EXIT.error, { code: `sandbox.${s.status}` });
+    if (s.status !== "active") { removeSandbox(ctx.root); throw expiredError(); }
   }
   throw new CliError("not claimed yet", EXIT.login, { code: "sandbox.claim_pending", claim_url: c.claim_url,
     next_step: "Ask the user to open claim_url, then run `figala claim --status`." });

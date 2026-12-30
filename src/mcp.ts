@@ -11,9 +11,11 @@ import { isAgency } from "./agency.ts";
 import { Api } from "./api.ts";
 import { type Ctx, type CtxOptions, makeCtx } from "./context.ts";
 import { startDeploy } from "./commands/deploy.ts";
+import { envTable } from "./env-files.ts";
 import { loginStep } from "./login.ts";
 import { type A, noSecrets, toolHandlers } from "./mcp-tools.ts";
 import { CliError, EXIT, makeOut } from "./output.ts";
+import { claimPart } from "./sandbox.ts";
 
 export { noSecrets };
 
@@ -30,14 +32,14 @@ function inside(ctx: Ctx, folder: string | undefined) {
 
 async function deployFolder(ctx: Ctx, a: A): Promise<A> {
   const s = await startDeploy(ctx, { dir: inside(ctx, a.folder), project: a.project, service: a.service, env: a.environment });
-  const out: A = { deployment_id: s.r.deployment_id, build_id: s.r.build_id, ...(s.r.upload ? { files: s.r.upload.files } : {}), ...s.extra, next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
-  const sb = s.extra.sandbox as { id?: string } | undefined;
+  const out: A = { deployment_id: s.r.deployment_id, build_id: s.r.build_id, ...(s.r.upload ? { files: s.r.upload.files } : {}), ...(s.r.variables_not_set ? { variables_not_set: s.r.variables_not_set } : {}), ...s.extra, next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
+  const sb = s.extra.sandbox as { id: string; expires_at?: string } | undefined;
   if (sb?.id) {
-    // Before sign-in: only the user can see the app; the claim link is for them.
-    const c = (await s.api.request<A>("POST", `/v1/sandbox/deployments/${sb.id}/claim`)).data;
-    out.claim_url = c.claim_url;
-    out.next_step = "Nobody else can see the app: give the user claim_url to keep it (it lives an hour without). Meanwhile call deployment_status with wait_seconds 50.";
+    // Before sign-in: the claim link is for the user; deployment_status gives it again when the app is live.
+    const c = await claimPart(ctx, s.api, sb);
+    Object.assign(out, c.data, { next_step: `${c.say} Meanwhile call deployment_status with deployment_id and wait_seconds 50; when the app is live, it returns claim_url again, a new one if this has expired.` });
   }
+  if (s.r.variables_not_set) out.next_step += ` The page is built without the variables in variables_not_set: ask the user for their values, ${sb?.id ? `put them in figala.toml under ${envTable((s.extra.service as { name?: string } | undefined)?.name)}` : "set them with set_env"}, and deploy again.`;
   return out;
 }
 

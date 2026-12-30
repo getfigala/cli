@@ -1,12 +1,13 @@
 // The service commands: deployments, redeploy, rollback, restart, scale.
 //
 //   figala deployments                  the service's deployments, newest first
-//   figala redeploy                     the live version again (new variables take effect), without a build
+//   figala redeploy                     the live version again (new variables take effect), without a build; with nothing live yet, the last attempt
 //   figala rollback [<deployment id>]   back to an earlier live deployment (default: the one before the live one); asks first
 //   figala restart                      the same version, rolling
 //   figala scale <n>                    instances 0-10, without a new deployment; 0 stops the service and asks first
-import { type Ctx, confirm, serviceTarget } from "../context.ts";
+import { type Ctx, confirm, serviceTarget, serviceUrl } from "../context.ts";
 import { CliError, EXIT, table, UsageError } from "../output.ts";
+import { redeployService } from "../redeploy.ts";
 import { finish } from "./deploy.ts";
 
 type Target = { project?: string | undefined; service?: string | undefined };
@@ -24,12 +25,9 @@ export async function deployments(ctx: Ctx, flags: Target) {
 
 export async function redeploy(ctx: Ctx, flags: Target & Wait) {
   const { api, o, svc } = await serviceTarget(ctx, flags);
-  if (!svc.live_deployment_id) throw new CliError(`service ${svc.name} has no live deployment`, EXIT.error, { code: "deployment.none", next_step: "Deploy first: `figala deploy`." });
-  const live = (await api.request<any>("GET", `/v1/deployments/${svc.live_deployment_id}`)).data;
-  const body = live.build_id ? { build_id: live.build_id } : live.image_repo && live.image_digest ? { image: `${live.image_repo}@${live.image_digest}` } : null;
-  if (!body) throw new CliError("the live deployment has neither a build nor an image to deploy again", EXIT.error, { code: "deployment.not_redeployable" });
-  const d = (await api.request<any>("POST", `/v1/services/${svc.id}/deployments`, { body })).data;
-  return finish(ctx, api, { build_id: live.build_id ?? null, deployment_id: d.id }, flags, { service: { id: svc.id, name: svc.name }, url: svc.urls[0] ?? o.url, redeploy_of: live.id });
+  const r = await redeployService(api, svc, "cli");
+  if (r.from === "last_attempt") ctx.out.info(`${svc.name} has no live version yet: ${r.rebuild ? "building the last code again" : "starting the last attempt again"}`);
+  return finish(ctx, api, { build_id: r.build_id, deployment_id: r.deployment_id }, flags, { service: { id: svc.id, name: svc.name }, url: serviceUrl(svc, o.url), redeploy_of: r.redeploy_of });
 }
 
 export async function rollback(ctx: Ctx, id: string | undefined, flags: Target & Wait & { yes: boolean }) {
@@ -44,7 +42,7 @@ export async function rollback(ctx: Ctx, id: string | undefined, flags: Target &
   const r = await api.request<any>("POST", `/v1/deployments/${targetId}/rollback`);
   if (r.body?.migration_between) ctx.out.warn("a migration ran after that deployment: the database does not roll back, the old code meets the new schema");
   return finish(ctx, api, { build_id: r.data.build_id ?? null, deployment_id: r.data.id }, flags,
-    { service: { id: svc.id, name: svc.name }, url: svc.urls[0] ?? o.url, rollback_of: targetId, migration_between: !!r.body?.migration_between });
+    { service: { id: svc.id, name: svc.name }, url: serviceUrl(svc, o.url), rollback_of: targetId, migration_between: !!r.body?.migration_between });
 }
 
 export async function restart(ctx: Ctx, flags: Target) {

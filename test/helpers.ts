@@ -23,6 +23,8 @@ export function fakeApi(routes: Record<string, Handler>) {
     else if (typeof init.body === "string") { try { body = JSON.parse(init.body); } catch { body = init.body; } }
     else if (init.body instanceof URLSearchParams) body = Object.fromEntries(init.body);
     const c: Call = { method, path: url.pathname, query: url.searchParams, auth: h.get("authorization"), org: h.get("figala-org"), type: h.get("content-type"), body, ...(raw ? { raw } : {}) };
+    // The deployed app itself, asked once it is live: it answers, unless the test has a route for "/".
+    if (url.origin !== API && c.path === "/" && !routes["GET /"]) return new Response("ok");
     calls.push(c);
     const key = Object.keys(routes).find((k) => { const [m, p] = k.split(" "); return m === method && new RegExp(`^${p}$`).test(url.pathname); });
     if (!key) return json({ error: { code: "test.no_route", message: `${method} ${url.pathname}` } }, 404);

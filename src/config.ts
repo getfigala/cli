@@ -10,6 +10,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { CliError, EXIT } from "./output.ts";
 
 export const DEFAULT_API = "https://api.figala.dev";
 
@@ -27,6 +28,21 @@ export function writePrivateJson(path: string, data: unknown) {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
   chmodSync(path, 0o600);
+}
+
+/**
+ * Can the sign-in be stored here? Checked before a link goes to the user: the approval of a sign-in that cannot be saved is
+ * lost. Agents often run in a sandbox where only the project folder can be written.
+ */
+export function checkConfigWritable(env: NodeJS.ProcessEnv = process.env) {
+  const dir = configDir(env), probe = join(dir, `.write-${process.pid}`);
+  try {
+    writePrivateJson(probe, null);
+    rmSync(probe, { force: true });
+  } catch (e) {
+    throw new CliError(`the sign-in cannot be saved: ${dir} is not writable (${(e as NodeJS.ErrnoException).code ?? (e as Error).message})`, EXIT.error, { code: "config.not_writable", path: dir,
+      next_step: "Allow writing to this folder, or set FIGALA_CONFIG_DIR to a private folder outside the project, the same for every figala command (for `figala mcp`: in the server's env). With an API token in FIGALA_TOKEN nothing is stored." });
+  }
 }
 
 export interface UserConfig { api?: string; org?: string }
@@ -127,8 +143,11 @@ export function isInside(parent: string, child: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-export interface ProjectLink { project_id: string; org_id?: string; service_id?: string; api?: string }
-export interface SandboxState { id: string; token: string; project_id: string; service_id: string; environment_id: string; url: string; expires_at: string; api: string }
+/** `claimed`: the project came from a claim, and nothing was deployed to it signed in yet. */
+export interface ProjectLink { project_id: string; org_id?: string; service_id?: string; api?: string; claimed?: boolean }
+/** The last claim link, given again while it lives (a new one cancels it). */
+export interface SandboxClaim { url: string; expires_at: string }
+export interface SandboxState { id: string; token: string; project_id: string; service_id: string; environment_id: string; url: string; expires_at: string; api: string; claim?: SandboxClaim }
 
 const figalaDir = (root: string) => join(root, ".figala");
 function ensureFigalaDir(root: string) {

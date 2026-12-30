@@ -6,6 +6,7 @@ import { parse as parseToml } from "smol-toml";
 import { Api, type Auth, resolveAuth } from "./api.ts";
 import { apiBase, credentialStore, type CredentialStore, projectRoot, type ProjectLink, readLink, readSandbox, type SandboxState } from "./config.ts";
 import { CliError, EXIT, type Out } from "./output.ts";
+import { sandboxState } from "./sandbox.ts";
 
 export interface Ctx {
   env: NodeJS.ProcessEnv;
@@ -20,6 +21,8 @@ export interface Ctx {
   version: string;
   userAgent: string;
   fetch: typeof fetch;
+  /** For addresses outside the API. The remote MCP server calls the API inside its own process, so there the two differ. */
+  outside?: typeof fetch;
   sleep: (ms: number) => Promise<void>;
   /** All of stdin (for a secret value: never from the command line, where other processes see it). */
   readStdin(): Promise<string>;
@@ -133,9 +136,30 @@ export async function findProject(api: Api, idOrSlug: string): Promise<ProjectSu
 
 export interface Overview { id: string; slug: string; url: string; status?: string; services: Array<{ id: string; name: string; type: string; primary: boolean; urls: string[]; environment_id: string;
   live_deployment_id: string | null; last_deployment: { id: string; status: string; failure: { code: string | null; message: string | null } | null } | null }>;
-  environments: Array<{ id: string; name: string; kind: string; protection?: string }> }
+  environments: Array<{ id: string; name: string; kind: string; protection?: string }>;
+  suspended?: { reason: string; not_free: string[] | null } | null;
+  /** A plan that is ordered already: it waits for its first day, or for its first payment. */
+  pending_plan?: { plan: string; starts_at: string } | null; pending_payment?: { plan: string; pay_by: string | null } | null }
 
 export const overview = async (api: Api, projectId: string) => (await api.request<Overview>("GET", `/v1/projects/${projectId}`)).data;
+
+const STOPPED: Record<string, string> = {
+  payment_overdue: "an invoice of the organization is still open. The user pays it on the Billing page of the dashboard; then the project starts again by itself.",
+  plan_ended: "its paid period has ended. The user chooses a plan on the project's page in the dashboard, or moves it to the free plan there if it fits.",
+  withdrawn: "the order for its plan was withdrawn. The user chooses a plan on the project's page in the dashboard, or moves it to the free plan there if it fits.",
+  no_subscription: "it is on a paid plan and the organization has no subscription. The user chooses a plan on the project's page in the dashboard, or moves it to the free plan there if it fits.",
+  restricted: "a measure under the Acceptable Use Policy. The reason is in the email to the owners and admins; the project's page in the dashboard says how to object.",
+};
+/** Why nothing in the project runs now although its last deployment is live, and what starts it again; null when nothing stops it. */
+export function stopped(o: Pick<Overview, "status" | "suspended" | "pending_plan" | "pending_payment">): { reason: string; say: string } | null {
+  // A plan is ordered already: a second order would be refused, so the way on is its start or its payment.
+  if (o.suspended && ["plan_ended", "withdrawn", "no_subscription"].includes(o.suspended.reason) && (o.pending_plan || o.pending_payment)) return { reason: o.suspended.reason, say: `The project is stopped until its new plan starts: ${o.pending_plan
+    ? `the plan is ordered and starts on ${o.pending_plan.starts_at.slice(0, 10)}; the user can start it now on the Billing page of the dashboard.`
+    : "the plan is ordered, but its first payment did not go through. The user pays it on the Billing page of the dashboard; then the project starts again by itself."} Its data is kept.` };
+  if (o.suspended) return { reason: o.suspended.reason, say: `The project is stopped: ${STOPPED[o.suspended.reason] ?? "the project's page in the dashboard says why."} Its data is kept.` };
+  if (o.status === "paused") return { reason: "paused", say: "The project is paused (7 days without a visitor or a deployment). `figala resume` or the next deployment starts it again; its data is kept." };
+  return null;
+}
 
 /**
  * The plan of a new project when none is given: the shared pool in an organization on the Business plan, else free. The API
@@ -171,6 +195,8 @@ export async function locateProject(api: Api, key: string): Promise<{ project: P
 
 /** The project of this folder (signed-in): --project, the linked project, or figala.toml's project key. */
 export async function currentProject(ctx: Ctx, api: Api, flag?: string): Promise<{ project: ProjectSummary; api: Api }> {
+  // Deployed before sign-in and claimed since: the claimed project is the folder's.
+  if (!flag && !ctx.link) await sandboxState(ctx);
   const key = flag ?? ctx.link?.project_id ?? tomlProject(ctx.root);
   if (!key) throw new CliError("no project for this folder", EXIT.usage, { code: "project.unknown", next_step: "Run `figala link <project>`, pass --project, or deploy (it creates the project)." });
   const found = await locateProject(api, key);
@@ -179,10 +205,10 @@ export async function currentProject(ctx: Ctx, api: Api, flag?: string): Promise
 }
 
 /** The service: --service by name, the linked service, else the primary one. */
-export function pickService(o: Overview, name?: string, linked?: string) {
+export function pickService(o: Overview, name?: string, linked?: string, noService = "Deploy first: `figala deploy`.") {
   const s = name ? o.services.find((x) => x.name === name || x.id === name) : (linked && o.services.find((x) => x.id === linked)) || o.services.find((x) => x.primary) || o.services[0];
   if (!s) throw new CliError(name ? `no service ${name} in project ${o.slug}` : `project ${o.slug} has no service yet`, EXIT.error,
-    { code: "service.not_found", next_step: name ? `Services: ${o.services.map((x) => x.name).join(", ") || "none"}.` : "Deploy first: `figala deploy`." });
+    { code: "service.not_found", next_step: name ? `Services: ${o.services.map((x) => x.name).join(", ") || "none"}.` : noService });
   return s;
 }
 
@@ -225,3 +251,7 @@ export async function confirm(ctx: Ctx, o: { yes: boolean; action: string; name:
     if (answer.trim() !== o.name) throw new CliError("not confirmed", EXIT.usage, { code: "confirmation_declined" });
   } finally { rl.close(); }
 }
+
+/** The address of the service; a worker or a cron has none, and the project's address would lead nowhere. */
+export const serviceUrl = (svc: { type?: string; urls: string[] }, projectUrl: string | null) =>
+  svc.urls[0] ?? (svc.type === "worker" || svc.type === "cron" ? null : projectUrl);

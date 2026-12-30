@@ -20,7 +20,7 @@ export class UsageError extends CliError {
   constructor(message: string) { super(message, EXIT.usage); }
 }
 
-const AGENT_VARS = ["AI_AGENT", "CLAUDECODE", "CLAUDE_CODE", "CURSOR_AGENT", "GEMINI_CLI", "CODEX_SANDBOX", "CODEX_THREAD_ID", "OPENCODE", "COPILOT_AGENT"];
+const AGENT_VARS = ["AI_AGENT", "CLAUDECODE", "CLAUDE_CODE", "CURSOR_AGENT", "GEMINI_CLI", "CODEX_SANDBOX", "CODEX_THREAD_ID", "OPENCODE", "COPILOT_AGENT", "GOOSE_TERMINAL"];
 
 /** The agent or tool that runs us, if it says so (for the sandbox's client_id and for the output defaults). */
 export function agentName(env: NodeJS.ProcessEnv = process.env): string | null {
@@ -30,6 +30,8 @@ export function agentName(env: NodeJS.ProcessEnv = process.env): string | null {
   if (env.GEMINI_CLI) return "gemini-cli";
   if (env.CODEX_SANDBOX || env.CODEX_THREAD_ID) return "codex";
   if (env.OPENCODE) return "opencode";
+  // https://goose-docs.ai/docs/guides/environment-variables
+  if (env.GOOSE_TERMINAL) return "goose";
   if (Object.keys(env).some((k) => k.startsWith("COPILOT_"))) return "copilot";
   return null;
 }

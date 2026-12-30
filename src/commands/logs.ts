@@ -8,6 +8,7 @@
 import type { Api } from "../api.ts";
 import { type Ctx, currentProject, type Overview, overview, pickService } from "../context.ts";
 import { CliError, EXIT, UsageError } from "../output.ts";
+import { liveSandbox } from "../sandbox.ts";
 
 export interface LogFlags { project?: string | undefined; service?: string | undefined; since?: string | undefined; q?: string | undefined; level?: string | undefined;
   limit?: number | undefined; follow: boolean; build?: string | boolean | undefined }
@@ -23,6 +24,7 @@ export function sinceToIso(v: string, now = Date.now()): string {
 async function target(ctx: Ctx, flags: LogFlags): Promise<{ api: Api; o: Overview; svc: Overview["services"][number] }> {
   const api0 = await ctx.api();
   if (api0.auth.kind === "none" || api0.auth.kind === "sandbox") {
+    if (api0.auth.kind === "none") await liveSandbox(ctx);
     const api = api0.auth.kind === "sandbox" ? api0 : ctx.sandboxApi();
     const projectId = ctx.sandbox?.project_id ?? (api ? (await api.request<any>("GET", "/v1/me")).data?.auth?.project_ids?.[0] : null);
     if (!api || !projectId) throw new CliError("sign-in required", EXIT.login, { code: "auth.required", next_step: "Run `figala login` (or deploy first: `figala deploy`)." });

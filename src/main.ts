@@ -193,7 +193,7 @@ const COMMANDS: Record<string, Command> = {
   },
   deployments: { summary: "The service's deployments, newest first", usage: "figala deployments [--service <s>]", options: { ...TARGET }, run: (ctx, v) => deployments(ctx, target(v)) },
   redeploy: {
-    summary: "Deploy the live version again, without a build (new variables take effect)",
+    summary: "Deploy the live version again, without a build (new variables take effect); with nothing live yet, the last attempt",
     usage: "figala redeploy [--service <s>] [--no-wait]", options: { ...TARGET, ...WAIT }, run: (ctx, v) => redeploy(ctx, { ...target(v), ...wait(v) }),
   },
   rollback: {
@@ -255,12 +255,12 @@ const COMMANDS: Record<string, Command> = {
       port: opt(v.port, "port"), showPassword: !!v["show-password"] }, tail),
   },
   git: {
-    summary: "Connect the service to a GitHub repository: a push deploys",
-    usage: "figala git connect <owner/repo> [--branch <branch>]",
-    options: { ...TARGET, branch: { type: "string", desc: "the branch (default: the repository's default)" } },
+    summary: "Connect a GitHub repository and build it; after that a push deploys. Without a project it creates one",
+    usage: "figala git connect <owner/repo> [--branch <branch>] [--no-deploy]",
+    options: { ...TARGET, branch: { type: "string", desc: "the branch (default: the repository's default)" }, "no-deploy": { type: "boolean", desc: "only connect: the next push deploys" } },
     run: (ctx, v, a) => {
-      if (a[0] !== "connect") throw new UsageError("usage: figala git connect <owner/repo> [--branch <branch>]");
-      return gitConnect(ctx, a[1], { ...target(v), branch: str(v.branch) });
+      if (a[0] !== "connect") throw new UsageError("usage: figala git connect <owner/repo> [--branch <branch>] [--no-deploy]");
+      return gitConnect(ctx, a[1], { ...target(v), branch: str(v.branch), noDeploy: !!v["no-deploy"] });
     },
   },
   templates: {

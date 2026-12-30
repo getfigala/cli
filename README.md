@@ -41,7 +41,7 @@ and other musl systems `apk add libstdc++ libgcc` first), or `brew install getfi
 | `figala db [create \| status \| query \| backups \| restore \| swap \| cancel \| ca \| pool \| public \| share \| shares \| unshare \| delete]` | Databases. `query` reads by default (`--restore <id>`: the restored copy, before the swap); `share --with <project>` lets another project of the organization read it (paid plans, never write). `--write`, `swap`, `unshare` and `delete` ask first. |
 | `figala db connect [--port n]`, `figala db shell [-- psql args]` | The database through a tunnel (a WebSocket to the platform, a local port on 127.0.0.1): no public access needed. `shell` starts `psql` (`mariadb`, `valkey-cli`) with the password in its environment, never on its command line. For an agent `connect` prints the password only with `--show-password`. |
 | `figala run -- <command>` | A local command with the service's variables, secrets included; the databases they point to are reached through local tunnels (`DATABASE_URL`, `PGHOST`, … rewritten to 127.0.0.1). `FIGALA_TOKEN` is not passed on; the exit code is the command's. |
-| `figala git connect <owner/repo>` | A push to the branch deploys. |
+| `figala git connect <owner/repo>` | Connects the repository and builds it; after that a push to the branch deploys. Without a project it creates one. |
 | `figala buckets [files \| get \| put \| delete]` | File storage: browse, download, upload. |
 | `figala wp -- <arguments>` | WP-CLI on a WordPress service, in a one-off job. |
 | `figala protection [on \| off]` | Who can open the app: your organization or everyone. |
