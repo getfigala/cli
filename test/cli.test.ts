@@ -523,6 +523,15 @@ describe("deploy signed in", () => {
       next_step: "Add express to dependencies in package.json, then deploy again." });
   });
 
+  it("a deployment replaced by a newer one points at the newer one, not at the build log", async () => {
+    const api = fakeApi({ ...signedRoutes("failed"), "GET /v1/deployments/dep_1": () => json({ data: { id: "dep_1", status: "superseded", reason: "a newer deployment started" } }),
+      "GET /v1/deployments/dep_1/explanation": () => json({ data: { explanation: null } }) });
+    const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(1);
+    expect(r.out.error).toMatchObject({ code: "deploy.superseded", status: "superseded", message: "the deployment was replaced: a newer deployment started" });
+    expect(r.out.error.next_step).toMatch(/newer deployment .*figala status/);
+  });
+
   it("sends Figala-Org with an OAuth token; without an organization the API's org.not_selected exits with 2", async () => {
     const api = fakeApi({ ...signedRoutes("live"), "GET /v1/me": () => json({ data: { organizations: [] } }),
       "GET /v1/projects": (c) => c.org ? json({ data: [], next_cursor: null }) : json({ error: { code: "org.not_selected", message: "An OAuth token needs the Figala-Org header." } }, 400),

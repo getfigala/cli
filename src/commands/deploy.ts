@@ -132,9 +132,10 @@ export async function finish(ctx: Ctx, api: Api, r: { build_id: string | null; d
   const ex = (await api.request<any>("GET", `/v1/deployments/${r.deployment_id}/explanation`, { allow: [403, 404] }).catch(() => null))?.data?.explanation ?? null;
   // The reason is stored as "<code>: <text>"; the message carries the text once, the code goes to `code`.
   const why = d.failure?.message ?? (d.reason ? String(d.reason).split("\n")[0] : null);
-  throw new CliError(`the deployment ${d.status}${why ? `: ${why}` : ""}`, EXIT.error, {
+  throw new CliError(`the deployment ${d.status === "superseded" ? "was replaced" : d.status === "cancelled" ? "was cancelled" : d.status}${why ? `: ${why}` : ""}`, EXIT.error, {
     code: d.failure?.code ?? `deploy.${d.status}`, status: d.status, ...r, ...extra, failure: d.failure ?? null, explanation: ex,
-    next_step: ex?.fix?.[0] ?? (r.build_id ? `Read the build log: figala logs --build ${r.build_id}.` : "Read the log: figala logs."),
+    next_step: d.status === "superseded" ? "A newer deployment of this service replaced this one, nothing is broken: follow the newer one with `figala status`."
+      : ex?.fix?.[0] ?? (r.build_id ? `Read the build log: figala logs --build ${r.build_id}.` : "Read the log: figala logs."),
   });
 }
 
