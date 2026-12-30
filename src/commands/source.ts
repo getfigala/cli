@@ -40,10 +40,12 @@ async function ensureProject(ctx: Ctx, flag: string | undefined, o: { name: stri
 
   const plan = await defaultPlan(api);
   const base = key ?? suggestProjectName(o.base) ?? `app-${suffix()}`;
+  let refused = false;
   for (let i = 0; ; i++) {
-    const slug = i ? `${base.slice(0, 19).replace(/-+$/, "")}-${suffix()}` : base;
+    // A repository named after a brand (netflix-clone) cannot be an address, with a suffix neither: that project gets a neutral one.
+    const slug = refused ? `app-${suffix()}` : i ? `${base.slice(0, 19).replace(/-+$/, "")}-${suffix()}` : base;
     try {
-      const p = (await api.request<ProjectSummary>("POST", "/v1/projects", { body: { name: key ?? o.name, slug, plan } })).data;
+      const p = (await api.request<ProjectSummary>("POST", "/v1/projects", { body: { name: refused ? slug : key ?? o.name, slug, plan } })).data;
       const linked = !!fromToml || o.link();
       if (linked) writeLink(ctx.root, { project_id: p.id, ...(api.auth.org ? { org_id: api.auth.org } : {}), api: ctx.apiBase });
       ctx.out.info(`created project ${p.slug ?? slug} (${p.plan ?? plan})`);
@@ -51,6 +53,7 @@ async function ensureProject(ctx: Ctx, flag: string | undefined, o: { name: stri
     } catch (e) {
       // A name the user gave is theirs to change; the one we chose gets a suffix.
       if (key || i >= 3 || !(e instanceof CliError) || (e.data?.code !== "project.name_taken" && e.data?.code !== "project.name_invalid")) throw e;
+      refused = e.data?.code === "project.name_invalid";
     }
   }
 }

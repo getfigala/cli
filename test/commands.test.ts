@@ -456,6 +456,16 @@ describe("git, templates, previews, export, mail", () => {
     expect(jo.out.next_step).toContain("`figala status --project shop`");
     expect(existsSync(LINK())).toBe(false);
   });
+  // 2026-12-30, live: the suffix did not help, because the address still had the brand in it.
+  it("git connect without a project: a repository named after a brand gets a neutral project name", async () => {
+    const api = none({ ...REPOS(["acme/netflix-clone"]), ...BE, "POST /v1/projects": (c) => (c.body as { slug: string }).slug.includes("netflix") ? json({ error: { code: "project.name_invalid", message: "looks like a brand" } }, 422)
+      : json({ data: { id: "prj_n", slug: (c.body as { slug: string }).slug, plan: "free" } }, 201) });
+    rmSync(join(f.dir, "figala.toml"));
+    const r = await run(["git", "connect", "acme/netflix-clone"], api);
+    expect(r.code, r.stdout + r.stderr).toBe(0);
+    const kert = api.of("POST", "/v1/projects").map((c) => c.body as { name: string; slug: string });
+    expect(kert.map((k) => k.slug)).toEqual(["netflix-clone", expect.stringMatching(/^app-[a-z0-9]{4}$/)]); expect(kert[1]!.name).toBe(kert[1]!.slug);
+  });
   it("git connect in a project without a service: the repository brings it; an unknown --project is an error, not a new project", async () => {
     const ures = { "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "x", environments: [], services: [] } }), "POST /v1/projects/prj_9/repository": () => json({ data: { repository: "acme/shop", branch: "main", builds: [] } }, 202) };
     const api = project(ures), r = await run(["git", "connect", "acme/shop", "--branch", "main"], api);
