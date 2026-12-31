@@ -45,6 +45,8 @@ const SECRET_KEY = /(SECRET|PASSWORD|PASSWD|PASS$|_PWD$|TOKEN|PRIVATE|CREDENTIAL
 /** Secrets that are any long random string to the app (session signing, encryption). */
 const RANDOM_SECRET = /^(?!.*(AWS|S3|STRIPE|OPENAI|ANTHROPIC|GOOGLE|GITHUB|GITLAB|SLACK|SMTP|MAIL|TWILIO|OAUTH|OIDC|CLIENT|WEBHOOK_URL)).*(SECRET|SECRET_KEY(_BASE)?|JWT|SESSION|COOKIE|ENCRYPTION_?KEY|SIGNING_?KEY|HASH_?KEY|SALT|PEPPER|AUTH_?KEY|INTERNAL_(API_)?(TOKEN|KEY)|RUNNERS_AUTH_TOKEN)/i;
 const NOT_SECRET_VALUE = /^(true|false|yes|no|on|off|none|[0-9]{1,6})?$/i;
+/** The key of a known provider is a secret under any name (F-11). The same list as the server's figala.toml check (packages/core konfig.ts TITOK_ERTEKEK). */
+const SECRET_VALUE = /(?<![A-Za-z0-9])([sr]k_(live|test)_[A-Za-z0-9]{3,}|whsec_[A-Za-z0-9+/=]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|(AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])|xox[abeoprs]-[A-Za-z0-9-]{10,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|sk-(ant|proj|svcacct)-[A-Za-z0-9_-]{10,}|fgl_[A-Za-z0-9_-]{20,})|-----BEGIN [A-Z ]*PRIVATE KEY/;
 const RESERVED_ENV = /^(PORT|HOSTNAME|FIGALA_.*)$/;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const RUNNERS = new Set(["sh", "bash", "/bin/sh", "/bin/bash", "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "python", "python3", "gunicorn", "uvicorn", "celery",
@@ -323,6 +325,7 @@ export function composeToFigala(text: string, opts: { project?: string | null } 
       if (dbKeys!.user && /USER/i.test(key) && v && (v === dbVal(0) || (main.engine === "postgres" && v === "postgres"))) return ref(DB_NAME, dbKeys!.user);
       if (dbKeys!.name && /(NAME|DATABASE|_DB|DBNAME)$/i.test(key) && v && (v === dbVal(2) || (main.engine === "postgres" && !dbVal(2) && v === (dbVal(0) ?? "postgres")))) return ref(DB_NAME, dbKeys!.name);
     }
+    if (SECRET_VALUE.test(v)) return { skip: "it looks like a secret" };
     if (SECRET_KEY.test(key) && !NOT_SECRET_VALUE.test(v)) {
       const known = generated.get(v);
       if (known) return known;

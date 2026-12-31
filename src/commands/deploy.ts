@@ -5,6 +5,8 @@
 //   primary one (created as `web` if the project has none). A figala.toml in the folder is applied first (PUT
 //   /v1/projects/{id}/config: services, databases, variables, predeploy), so this deployment already runs with it; an
 //   invalid file stops before the upload with every error at once.
+// - Without a figala.toml the first deployment of a folder gets what its code asks for: a Postgres database and the migration as
+//   the pre-deploy command (signs.ts). Until 0.4.4 such an app went live without a table, and its first page answered 500.
 // - A service with `image` in figala.toml runs that ready image: nothing is uploaded or built.
 // - Not signed in: a deployment before sign-in (sandbox, 03. fejezet 3.16) for one hour. figala.toml applies here too, within
 //   the limits (one service, one Postgres, variables); what is left out comes back in config.warnings. Only the person who
@@ -14,15 +16,17 @@
 // - On failure the result carries the platform's explanation (cause, evidence, fix) and exits with 1.
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { signNotes } from "@figala/mcp/signs";
 import { Api } from "../api.ts";
 import { writeLink, writeSandbox } from "../config.ts";
-import { type Ctx, defaultPlan, locateProject, needLogin, overview, pickEnvironment, pickService, readToml, serviceUrl, tomlProject } from "../context.ts";
+import { type Ctx, type Overview, defaultPlan, locateProject, needLogin, overview, pickEnvironment, pickService, readToml, serviceUrl, tomlProject } from "../context.ts";
 import { suggestProjectName } from "../detect.ts";
 import { notSet, publicNames, setHint } from "../env-files.ts";
 import { firstAnswer } from "../first-answer.ts";
 import { agentName, CliError, EXIT } from "../output.ts";
 import { checkFolder, packFolder } from "../pack.ts";
 import { claimedError, claimPart, clock, sandboxState } from "../sandbox.ts";
+import { folderSigns, setupToml } from "../signs.ts";
 
 export interface DeployFlags { dir?: string | undefined; project?: string | undefined; service?: string | undefined; plan?: string | undefined; env?: string | undefined; wait: boolean; timeoutSec: number }
 
@@ -31,6 +35,21 @@ const TERMINAL = new Set(["live", "failed", "cancelled", "superseded", "rolled_b
 
 /** An app that listens on localhost or on another port never answers: this long after the platform said so, an agent stops waiting. */
 const HINT_HOLDS_MS = 20_000;
+/** What the health check sees from outside (nothing on the port, an error status) can still be a slow start: an agent gives it this long. */
+const PROBE_HOLDS_MS = 120_000;
+const holds = (code: unknown) => code === "start.not_reachable" ? HINT_HOLDS_MS : ["start.refused", "start.status", "start.timeout", "start.not_http"].includes(String(code)) ? PROBE_HOLDS_MS : Infinity;
+
+export interface Stage { name: string; seconds: number; running: boolean }
+const DOING: Record<string, string> = { source: "fetching the source", scan: "checking for secrets and known vulnerabilities", prepare: "working out the build", build: "installing and building", upload: "uploading the image", wait: "the image is ready" };
+const TOOK: Record<string, string> = { queued: "waiting", source: "source", scan: "checks", prepare: "prepare", build: "build", upload: "image upload", wait: "waiting to start", migrate: "migration", start: "start" };
+const sec = (s: number) => s < 90 ? `${Math.round(s)} s` : `${Math.floor(Math.round(s) / 60)} min ${Math.round(s) % 60} s`;
+
+/** "It took 1 min 36 s: waiting 3 s, source 2 s, …" from the platform's stages; null when it gave none (an older one). */
+export function tookLine(stages: Stage[] | undefined): string | null {
+  if (!stages?.length) return null;
+  const parts = stages.filter((s) => s.seconds >= 1).map((s) => `${TOOK[s.name] ?? s.name} ${sec(s.seconds)}`);
+  return `It took ${sec(stages.reduce((n, s) => n + s.seconds, 0))}${parts.length > 1 ? `: ${parts.join(", ")}` : ""}.`;
+}
 
 /**
  * Polls the deployment until it ends; status changes go to stderr, and so does the platform's hint about an app that does not
@@ -38,24 +57,34 @@ const HINT_HOLDS_MS = 20_000;
  */
 export async function waitDeployment(ctx: Ctx, api: Api, id: string, timeoutSec: number) {
   const until = Date.now() + timeoutSec * 1000;
-  let last = "", said = "", since = 0;
+  let last = "", said = "", since = 0, cold = false;
   const agent = !ctx.interactive && !ctx.env.CI;
   for (;;) {
     const d = (await api.request<any>("GET", `/v1/deployments/${id}`)).data;
-    if (d?.status !== last) { last = d?.status; ctx.out.info(`deployment ${id}: ${last}${d?.reason && !TERMINAL.has(last) ? ` (${d.reason})` : ""}`); }
+    // The platform's reason says more than the stage only while the ready image waits for another service's pre-deploy command.
+    const held = d?.status === "building" && String(d.reason ?? "").startsWith("the image is ready;") ? d.reason as string : undefined;
+    const stage = held ?? (d?.status === "building" ? DOING[(d.stages as Stage[] | undefined)?.at(-1)?.name ?? ""] : undefined), now = `${d?.status}${stage ? `: ${stage}` : ""}`;
+    if (now !== last) { last = now; ctx.out.info(`deployment ${id}: ${now}${d?.reason && !stage && !TERMINAL.has(d.status) ? ` (${d.reason})` : ""}`); }
+    if (d?.cold_build && !cold && d.status === "building") { cold = true; ctx.out.info("the first build of a service has no cache yet, so it takes longer; the next ones are faster"); }
     if (TERMINAL.has(d?.status)) return d;
     const h = d?.status === "starting" ? d.hint : null;
     if (h && h.message !== said) { said = h.message; since = Date.now(); ctx.out.warn([h.message, h.fix?.[0]].filter(Boolean).join(" ")); }
-    if (agent && h?.code === "start.not_reachable" && Date.now() - since >= HINT_HOLDS_MS) return { ...d, not_answering: true };
+    if (agent && h && Date.now() - since >= holds(h.code)) return { ...d, not_answering: true };
     if (Date.now() > until) return { ...d, timed_out: true };
     await ctx.sleep(3000);
   }
 }
 
-type Applied = { applied: true; changes: string[]; warnings: string[]; deployments: Array<{ deployment_id: string; service_id: string }>; image_errors: Array<{ service_id: string; code: string; message: string }> };
-type Run = { upload?: { id: string; sha256: string; bytes: number; files: number }; build_id: string | null; deployment_id: string; cold: string | null;
+type Also = { service_id: string; service: string; build_id: string | null; deployment_id: string | null; error?: string };
+/** `detected`: the folder has no figala.toml, and this is what its code asked for. */
+type Applied = { detected?: { database: string | null; predeploy: string | null }; applied: true; changes: string[]; warnings: string[]; deployments: Array<{ deployment_id: string; service_id: string }>; image_errors: Array<{ service_id: string; code: string; message: string }> };
+type Run = { upload?: { id: string; sha256: string; bytes: number; files: number }; build_id: string | null; deployment_id: string; /** Did this build start without a cache? The upload already knows it sometimes; the finished deployment always does. */ cold: boolean | null;
   /** Public variables of the left-out .env files that are not on the platform: the built page has no value for them. */
-  variables_not_set?: string[] };
+  variables_not_set?: string[];
+  /** The other services of figala.toml that were queued from the same folder (a cron, a worker, an API next to the site). */
+  also?: Also[];
+  /** What the code asks for and the service does not have; asked only when the first page fails. */
+  setup?: () => Promise<string[]> };
 
 /**
  * The `image` key of the service in the folder's figala.toml: such a service runs a ready image, there is nothing to build.
@@ -72,10 +101,16 @@ function tomlImage(dir: string, service: string, sandbox: boolean): string | nul
 /** Does any service of the folder's figala.toml run a ready image? Then the folder may hold nothing else, and is not uploaded. */
 const runsReadyImage = (dir: string) => Object.values((readToml(dir) as { services?: Record<string, { image?: unknown }> } | null)?.services ?? {}).some((s) => typeof s?.image === "string");
 
+/** The other services of the folder's figala.toml that are built from it: without --service one `figala deploy` puts all of them live. */
+function siblings(dir: string, o: Overview, svc: { id: string; environment_id?: string }) {
+  const t = (readToml(dir) as { services?: Record<string, { image?: unknown }> } | null)?.services ?? {};
+  return o.services.filter((s) => s.id !== svc.id && s.environment_id === svc.environment_id && t[s.name] && typeof t[s.name]!.image !== "string").map((s) => s.id);
+}
+
 /** Runs the service: the ready image of figala.toml (deployed by the config, or again on request), or the uploaded folder. */
-async function run(ctx: Ctx, api: Api, dir: string, projectId: string, svc: { id: string; name: string; environment_id?: string }, config: Applied | null, sandbox = false): Promise<Run> {
+async function run(ctx: Ctx, api: Api, dir: string, projectId: string, svc: { id: string; name: string; environment_id?: string }, config: Applied | null, sandbox = false, others: string[] = []): Promise<Run> {
   const image = config ? tomlImage(dir, svc.name, sandbox) : null;
-  if (!image) return uploadAndBuild(ctx, api, dir, svc.id, [`/v1/services/${svc.id}/variables`, ...(svc.environment_id ? [`/v1/environments/${svc.environment_id}/variables`] : []), ...(sandbox ? [] : [`/v1/projects/${projectId}/variables`])]);
+  if (!image) return uploadAndBuild(ctx, api, dir, svc.id, [`/v1/services/${svc.id}/variables`, ...(svc.environment_id ? [`/v1/environments/${svc.environment_id}/variables`] : []), ...(sandbox ? [] : [`/v1/projects/${projectId}/variables`])], others);
   const err = config!.image_errors.find((e) => e.service_id === svc.id);
   if (err) throw new CliError(err.message, EXIT.error, { code: err.code, service: svc.name, image });
   ctx.out.info(`${svc.name} runs the image ${image}: no build, the folder is not uploaded`);
@@ -84,7 +119,7 @@ async function run(ctx: Ctx, api: Api, dir: string, projectId: string, svc: { id
   return { build_id: null, deployment_id: id, cold: null };
 }
 
-async function uploadAndBuild(ctx: Ctx, api: Api, dir: string, serviceId: string, scopes: string[]): Promise<Run> {
+async function uploadAndBuild(ctx: Ctx, api: Api, dir: string, serviceId: string, scopes: string[], others: string[] = []): Promise<Run> {
   const packed = await packFolder(dir);
   try {
     if (packed.skipped.env.length) ctx.out.info(`left out (secrets stay on this machine): ${packed.skipped.env.join(", ")}`);
@@ -93,15 +128,29 @@ async function uploadAndBuild(ctx: Ctx, api: Api, dir: string, serviceId: string
     if (packed.skipped.symlinks.length) ctx.out.warn(`symbolic links are not uploaded: ${packed.skipped.symlinks.slice(0, 5).join(", ")}${packed.skipped.symlinks.length > 5 ? " …" : ""}`);
     ctx.out.info(`uploading ${packed.files} files (${size(packed.bytes)})…`);
     const up = (await api.request<any>("POST", `/v1/services/${serviceId}/uploads`, { raw: readFileSync(packed.file), contentType: "application/gzip" })).data;
-    const b = (await api.request<any>("POST", `/v1/services/${serviceId}/builds`, { body: { upload_id: up.id, deploy: true } })).data;
+    const b = (await api.request<any>("POST", `/v1/services/${serviceId}/builds`, { body: { upload_id: up.id, deploy: true, ...(others.length ? { with_services: others } : {}) } })).data;
+    const also = (b.also ?? []) as Also[];
+    if (also.length) ctx.out.info(`the same folder also deploys: ${also.map((x) => x.service).join(", ")}`);
     return { upload: { id: up.id, sha256: packed.sha256, bytes: packed.bytes, files: packed.files }, build_id: b.id as string, deployment_id: b.deployment_id as string, cold: b.cold_start ?? null,
-      ...(missing.length ? { variables_not_set: missing } : {}) };
+      ...(also.length ? { also } : {}), ...(missing.length ? { variables_not_set: missing } : {}) };
   } finally {
     rmSync(packed.dir, { recursive: true, force: true });
   }
 }
 
-export async function finish(ctx: Ctx, api: Api, r: { build_id: string | null; deployment_id: string; variables_not_set?: string[] }, flags: Pick<DeployFlags, "wait" | "timeoutSec">, extra: Record<string, unknown>) {
+/** The other services, one after the other: their builds started with the first one, so by now most of them are done. */
+async function waitOthers(ctx: Ctx, api: Api, also: Also[], timeoutSec: number) {
+  const until = Date.now() + timeoutSec * 1000, done: Array<Record<string, unknown> & { service: string; status: string }> = [];
+  for (const x of also) {
+    if (!x.deployment_id) { done.push({ service: x.service, deployment_id: null, status: "not_started", ...(x.error ? { reason: x.error } : {}) }); continue; }
+    ctx.out.info(`waiting for ${x.service}`);
+    const d = await waitDeployment(ctx, api, x.deployment_id, Math.max(30, Math.round((until - Date.now()) / 1000)));
+    done.push({ service: x.service, deployment_id: x.deployment_id, build_id: x.build_id, status: d.status, ...(d.status === "live" ? {} : { reason: d.failure?.message ?? d.hint?.message ?? d.reason ?? null }) });
+  }
+  return { done, bad: done.filter((x) => x.status !== "live" && x.status !== "superseded") };
+}
+
+export async function finish(ctx: Ctx, api: Api, { setup, ...r }: Pick<Run, "build_id" | "deployment_id" | "variables_not_set" | "setup" | "also">, flags: Pick<DeployFlags, "wait" | "timeoutSec">, extra: Record<string, unknown>) {
   const sandbox = extra.sandbox as { id: string; expires_at?: string } | undefined;
   if (!flags.wait) {
     const claim = sandbox ? await claimPart(ctx, api, sandbox) : null;
@@ -116,10 +165,14 @@ export async function finish(ctx: Ctx, api: Api, r: { build_id: string | null; d
     const claim = sandbox ? await claimPart(ctx, api, sandbox) : null;
     // Before sign-in only the person who claims the app can open it.
     const answer = sandbox ? null : await firstAnswer(extra.url as string | null | undefined, ctx.fetch, ctx.sleep);
-    const next = [unset, answer && answer.status !== 404 ? answer.fix : null, claim ? `${claim.say} For a new link run \`figala claim\`.` : null].filter(Boolean).join(" ");
-    ctx.out.result({ status: "live", ...r, ...extra, ...(d.hint ? { hint: d.hint } : {}), ...(answer ? { first_answer: answer } : {}), ...claim?.data, ...(next ? { next_step: next } : {}) },
-      [extra.url ? `Live: ${extra.url}` : `Live: ${(extra.service as { name?: string } | undefined)?.name ?? "the service"} is running (it has no web address).`, ...(d.hint ? [`${d.hint.message} ${d.hint.fix[0]}`] : []), ...(answer ? [`${answer.message} ${answer.fix}`] : []), ...(unset ? [unset] : []), ...(claim?.text ?? [])].join("\n"));
-    return EXIT.ok;
+    // A failing first page and a migration that nothing runs: the exact command says more than the list of usual causes.
+    const missing = answer && answer.status >= 500 && setup ? await setup().catch((): string[] => []) : [];
+    const others = r.also?.length ? await waitOthers(ctx, api, r.also, flags.timeoutSec) : null;
+    const failed = others?.bad.length ? `${others.bad.map((x) => `${x.service} is not live (${x.status}${x.reason ? `: ${x.reason}` : ""})`).join("; ")}. Read why with \`figala logs --service ${others.bad[0]!.service}\` or \`figala status\`, fix it, and deploy again.` : null;
+    const next = [failed, unset, ...(missing.length ? missing : [answer && answer.status !== 404 ? answer.fix : null]), claim ? `${claim.say} For a new link run \`figala claim\`.` : null].filter(Boolean).join(" ");
+    ctx.out.result({ status: "live", ...r, ...extra, ...(others ? { also: others.done } : {}), ...(typeof d.cold_build === "boolean" ? { cold: d.cold_build } : {}), ...(d.stages ? { stages: d.stages } : {}), ...(d.hint ? { hint: d.hint } : {}), ...(d.security ? { security: d.security } : {}), ...(answer ? { first_answer: answer } : {}), ...claim?.data, ...(next ? { next_step: next } : {}) },
+      [extra.url ? `Live: ${extra.url}` : `Live: ${(extra.service as { name?: string } | undefined)?.name ?? "the service"} is running (it has no web address).`, ...(others?.done.some((x) => x.status === "live") ? [`Live too: ${others.done.filter((x) => x.status === "live").map((x) => x.service).join(", ")}.`] : []), ...(failed ? [failed] : []), ...(tookLine(d.stages) ? [tookLine(d.stages)!] : []), ...(d.security ? [`${d.security.message} ${d.security.url}`] : []), ...(d.hint ? [`${d.hint.message} ${d.hint.fix[0]}`] : []), ...(answer ? [`${answer.message} ${missing.length ? missing.join(" ") : answer.fix}`] : []), ...(unset ? [unset] : []), ...(claim?.text ?? [])].join("\n"));
+    return failed ? EXIT.error : EXIT.ok;
   }
   if (d.not_answering) {
     throw new CliError(d.hint.message, EXIT.error, { code: "deploy.not_answering", ...r, ...extra, status: d.status, hint: d.hint,
@@ -139,13 +192,14 @@ export async function finish(ctx: Ctx, api: Api, r: { build_id: string | null; d
   });
 }
 
-async function deployAsSandbox(ctx: Ctx, dir: string, flags: Omit<DeployFlags, "wait" | "timeoutSec">): Promise<Started> {
+async function deployAsSandbox(ctx: Ctx, dir: string, flags: Omit<DeployFlags, "wait" | "timeoutSec">, client: Client): Promise<Started> {
   // The token works only while the app is not claimed; after a claim the user signs in instead. A folder that already belongs
   // to a project in an account needs sign-in too: a throwaway app next to it would become a second project.
   await sandboxState(ctx);
   if (ctx.link?.claimed) throw claimedError();
   if (ctx.link && (ctx.link.api ?? ctx.apiBase) === ctx.apiBase) throw needLogin("this folder belongs to a project in a Figala account; deploying to it needs sign-in");
   let s = ctx.sandbox && new Date(ctx.sandbox.expires_at).getTime() > Date.now() + 60_000 ? ctx.sandbox : null;
+  const first = !s;
   let api = s ? ctx.sandboxApi() : null;
   if (!s || !api) {
     const anon = new Api({ base: ctx.apiBase, auth: { kind: "none" }, userAgent: ctx.userAgent, fetch: ctx.fetch });
@@ -165,14 +219,16 @@ async function deployAsSandbox(ctx: Ctx, dir: string, flags: Omit<DeployFlags, "
     api = new Api({ base: ctx.apiBase, auth: { kind: "sandbox", bearer: s.token }, userAgent: ctx.userAgent, fetch: ctx.fetch });
   }
   // figala.toml applies here too (database, variables, Dockerfile, health): the sandbox token may write its own project.
-  const config = await applyToml(ctx, api, dir, s.project_id);
+  const config = await applyToml(ctx, api, dir, s.project_id) ?? (first ? await applySigns(ctx, api, dir, s.project_id, client) : null);
   const svc = config ? pickService(await overview(api, s.project_id), flags.service, s.service_id) : { id: s.service_id, name: "web", environment_id: s.environment_id };
   const r = await run(ctx, api, dir, s.project_id, svc, config, true);
   return { api, r, extra: { service: { id: svc.id, name: svc.name }, url: s.url, ...configOut(config), sandbox: { id: s.id, expires_at: s.expires_at, claimed: false } } };
 }
 
-const configOut = (c: Applied | null) => c ? { config: { applied: true, changes: c.changes, warnings: c.warnings } } : {};
+const configOut = (c: Applied | null) => !c ? {} : c.detected ? { set_up: c.detected, ...(c.warnings.length ? { warnings: c.warnings } : {}) } : { config: { applied: true, changes: c.changes, warnings: c.warnings } };
 
+/** Who reads the notes: a person or an agent with the CLI, or an agent with the MCP tools. */
+type Client = "cli" | "mcp";
 export type Started = { api: Api; r: Run; extra: Record<string, unknown> };
 
 /** `figala deploy`: start, then wait until live or failed. */
@@ -182,13 +238,13 @@ export async function deploy(ctx: Ctx, flags: DeployFlags) {
 }
 
 /** Pack, upload, build and queue the deployment; returns without waiting (the MCP deploy tool polls separately). */
-export async function startDeploy(ctx: Ctx, flags: Omit<DeployFlags, "wait" | "timeoutSec">): Promise<Started> {
+export async function startDeploy(ctx: Ctx, flags: Omit<DeployFlags, "wait" | "timeoutSec">, client: Client = "cli"): Promise<Started> {
   const dir = flags.dir ? resolve(flags.dir) : ctx.root;
   // Before anything is created: a wrong folder must not leave an empty project or deployment behind.
   if (!runsReadyImage(dir)) checkFolder(dir);
   const signed = await ctx.api();
-  if (signed.auth.kind === "sandbox") return deployWithSandboxToken(ctx, signed, dir, flags);
-  if (signed.auth.kind === "none") return deployAsSandbox(ctx, dir, flags);
+  if (signed.auth.kind === "sandbox") return deployWithSandboxToken(ctx, signed, dir, flags, client);
+  if (signed.auth.kind === "none") return deployAsSandbox(ctx, dir, flags, client);
 
   // Deployed before sign-in and claimed since: that project is the folder's, never a second one next to it.
   const before = ctx.link ? "none" : await sandboxState(ctx);
@@ -214,17 +270,18 @@ export async function startDeploy(ctx: Ctx, flags: Omit<DeployFlags, "wait" | "t
     if (made.data?.payment_required) ctx.out.info(`${plan} needs a subscription: the project runs on the free plan now; the checkout moves it to ${plan}: ${made.data.checkout_url}`);
   }
   writeLink(ctx.root, { project_id: p!.id, ...(api.auth.org ? { org_id: api.auth.org } : {}), api: ctx.apiBase });
-  const config = await applyToml(ctx, api, dir, p!.id);
+  let config = await applyToml(ctx, api, dir, p!.id);
   let o = await overview(api, p!.id);
   if (!o.services.length && !flags.service && !flags.env) {
-    await api.request("POST", `/v1/projects/${p!.id}/services`, { body: { name: "web", type: "web", primary: true } });
+    config ??= await applySigns(ctx, api, dir, p!.id, client);
+    if (!config?.detected) await api.request("POST", `/v1/projects/${p!.id}/services`, { body: { name: "web", type: "web", primary: true } });
     o = await overview(api, p!.id);
   }
   // --env: a szolgáltatás a megadott környezetből (05. fejezet 5.4; a 8. lépés átvétele találta, hogy hiányzott).
   const env = flags.env ? pickEnvironment(o, flags.env) : null;
   const svc = env ? pickService({ ...o, services: o.services.filter((s) => s.environment_id === env.id) }, flags.service)
     : pickService(o, flags.service, ctx.link?.service_id);
-  const r = await run(ctx, api, dir, o.id, svc, config);
+  const r = { ...await run(ctx, api, dir, o.id, svc, config, false, flags.service ? [] : siblings(dir, o, svc)), setup: () => missingSetup(api, dir, o.id, svc) };
   return { api, r, extra: { project: { id: o.id, slug: o.slug }, service: { id: svc.id, name: svc.name }, url: serviceUrl(svc, o.url), ...configOut(config), ...(note ? { note } : {}) } };
 }
 
@@ -246,20 +303,54 @@ async function applyToml(ctx: Ctx, api: Api, dir: string, projectId: string): Pr
   const file = join(dir, "figala.toml");
   if (!existsSync(file)) return null;
   const a = (await api.request<Partial<Applied> & { requires: string }>("PUT", `/v1/projects/${projectId}/config`,
-    { raw: new TextEncoder().encode(readFileSync(file, "utf8")), contentType: "application/toml" })).data;
+    { raw: new TextEncoder().encode(readFileSync(file, "utf8")), contentType: "application/toml", query: { with_deploy: "true" } })).data;
   for (const c of a.changes ?? []) ctx.out.info(`figala.toml: ${c}`);
   for (const w of a.warnings ?? []) ctx.out.info(`figala.toml (warning): ${w}`);
   return { applied: true, changes: a.changes ?? [], warnings: a.warnings ?? [], deployments: a.deployments ?? [], image_errors: a.image_errors ?? [] };
 }
 
+/**
+ * The first deployment of a folder without figala.toml: the database and the migration its code asks for, sent as a config the
+ * folder does not have. null when it asks for nothing, or when the platform refuses it (a used-up quota): then the app deploys
+ * without them, and the reason is said.
+ */
+async function applySigns(ctx: Ctx, api: Api, dir: string, projectId: string, client: Client): Promise<Applied | null> {
+  const signs = await folderSigns(dir), toml = setupToml(signs);
+  if (!toml) return null;
+  const predeploy = signs.migration?.sure ? signs.migration.command : null;
+  try {
+    const a = (await api.request<Partial<Applied>>("PUT", `/v1/projects/${projectId}/config`, { raw: new TextEncoder().encode(toml), contentType: "application/toml", query: { with_deploy: "true" } })).data;
+    const notes = signNotes(signs, { database_url: true, predeploy }, client);
+    ctx.out.info(`a Postgres database is created for the app (${signs.database!.from}); its address is in DATABASE_URL`);
+    if (predeploy) ctx.out.info(`before each new version goes live, \`${predeploy}\` runs (${signs.migration!.from})`);
+    for (const n of notes) ctx.out.warn(n);
+    return { detected: { database: signs.database!.from, predeploy }, applied: true, changes: a.changes ?? [], warnings: notes, deployments: [], image_errors: [] };
+  } catch (e) {
+    if (!(e instanceof CliError) || Number(e.data?.status ?? 0) >= 500) throw e;
+    ctx.out.warn(`the app asks for Postgres (${signs.database!.from}), and it could not be created: ${e.message}`);
+    return null;
+  }
+}
+
+/** What the folder's code asks for and the service does not have yet, each with its fix. */
+async function missingSetup(api: Api, dir: string, projectId: string, svc: { id: string; environment_id?: string }): Promise<string[]> {
+  const signs = await folderSigns(dir);
+  if (!signs.database && !signs.migration && !signs.sql_folder) return [];
+  const [s, missing] = await Promise.all([api.request<{ predeploy_cmd?: string | null }>("GET", `/v1/services/${svc.id}`).then((r) => r.data),
+    notSet(api, ["DATABASE_URL"], [`/v1/services/${svc.id}/variables`, ...(svc.environment_id ? [`/v1/environments/${svc.environment_id}/variables`] : []), `/v1/projects/${projectId}/variables`])]);
+  return signNotes(signs, { database_url: !missing.length, predeploy: s.predeploy_cmd ?? null, config_file: existsSync(join(dir, "figala.toml")) }, "cli");
+}
+
 /** FIGALA_TOKEN=fsb_…: the sandbox token given from outside (for example by an agent host), without .figala/sandbox.json. */
-async function deployWithSandboxToken(ctx: Ctx, api: Api, dir: string, flags: Omit<DeployFlags, "wait" | "timeoutSec">): Promise<Started> {
+async function deployWithSandboxToken(ctx: Ctx, api: Api, dir: string, flags: Omit<DeployFlags, "wait" | "timeoutSec">, client: Client): Promise<Started> {
   const me = (await api.request<any>("GET", "/v1/me")).data;
   const projectId = me?.auth?.project_ids?.[0];
   if (!projectId) throw claimedError();
   const id = String(me.auth.token_id ?? "").replace(/^sandbox:/, "");
   const config = await applyToml(ctx, api, dir, projectId);
-  const o = await overview(api, projectId);
+  let o = await overview(api, projectId);
+  // The first deployment of this token's app, in a folder without figala.toml.
+  if (!config && !flags.service && o.services.length === 1 && !o.services[0]!.last_deployment && !o.services[0]!.live_deployment_id && await applySigns(ctx, api, dir, projectId, client)) o = await overview(api, projectId);
   const svc = pickService(o, flags.service);
   const r = await run(ctx, api, dir, projectId, svc, config, true);
   return { api, r, extra: { service: { id: svc.id, name: svc.name }, url: serviceUrl(svc, o.url), ...configOut(config), sandbox: { id, project_id: projectId, claimed: false } } };

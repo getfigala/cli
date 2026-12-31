@@ -101,6 +101,95 @@ describe("the settings of a project from the CLI", () => {
   });
 });
 
+const meter = (used: number, limit: number | null) => ({ used, limit });
+const usage = { month: "2026-12", warning_ratio: 0.8, usage: [{ scope: "project", plan: "pro", project_name: "My app", project_slug: "my-app", build_minutes: meter(850, 1000), served_bytes: meter(2_500_000_000, 100_000_000_000), log_bytes: meter(1, null), mail: meter(0, 2000), database_bytes: meter(1024 ** 3, 5 * 1024 ** 3) }],
+  free: { awake_hours: { used_hours: 12.34, limit_hours: 750, exhausted: false, resets_at: "2027-01-01T00:00:00.000Z" }, active_projects: meter(1, 3), paused_projects: 0 } };
+const paid = { status: "active", plan_kind: "per_project", pending_start: null, pending_payment: null, overdue: null,
+  billing: { name: "Kiss Anna", email: "anna@example.com" },
+  subscription: { status: "active", interval: "month", currency: "eur", current_period_end: "2027-01-31T10:00:00.000Z", cancel_at: null, ended_at: null, pending_plan: null, items: [{ item: "pro", quantity: 1, interval: "month" }] },
+  invoices: [{ number: "FIG-1", status: "paid", currency: "eur", total_gross: 1524, paid_at: "2026-12-31T10:00:00.000Z", pdf_url: "https://pay.example/secret" }] };
+
+describe("usage and billing (read only)", () => {
+  const more = { "GET /v1/orgs/org_1/usage": () => json({ data: usage }), "GET /v1/orgs/org_1/subscription": () => json({ data: paid }) };
+
+  it("usage: the month against the limits, what is close to its limit, when it resets", async () => {
+    const r = await run(["usage"], api(more));
+    expect(r.code, JSON.stringify(r.out)).toBe(0);
+    expect(r.out).toMatchObject({ month: "2026-12", resets_at: "2027-01-01T00:00:00.000Z", near_limit: ["my-app: build minutes at 85%"] });
+    const t = (await runIn(folders(), ["usage"], api(more), TOKEN)).stdout;
+    expect(t).toMatch(/850 of 1000/);
+    expect(t).toMatch(/2\.5 GB of 100 GB/);
+    expect(t).toMatch(/12\.3 of 750 awake hours/);
+  });
+
+  it("billing: what is paid for, the renewal, the page to cancel on; no personal data", async () => {
+    const r = await run(["billing"], api(more));
+    expect(r.out).toMatchObject({ plan: "pro", subscription: { renews_at: "2027-01-31T10:00:00.000Z", ends_at: null, items: [{ item: "pro", quantity: 1, interval: "month" }] }, last_invoice: { total: 15.24, currency: "EUR", status: "paid" } });
+    expect(r.out.manage_url).toMatch(/\/szamlazas\?org=org_1&lap=szamlazas$/);
+    expect(JSON.stringify(r.out)).not.toMatch(/Kiss|anna@|pay\.example/);
+    const free = await run(["billing"], api({ ...more, "GET /v1/orgs/org_1/subscription": () => json({ data: { ...paid, status: "nincs", subscription: null, invoices: [] } }) }));
+    expect(free.out).toMatchObject({ plan: "free", subscription: null, last_invoice: null });
+  });
+
+  it("billing with a token that may not read it: the page for the user, not a dead end", async () => {
+    const r = await run(["billing"], api({ ...more, "GET /v1/orgs/org_1/subscription": () => json({ error: { code: "auth.token_not_allowed", message: "Billing cannot be reached with an API token." } }, 403) }));
+    expect(r.code).not.toBe(0);
+    expect(r.out.error).toMatchObject({ code: "auth.token_not_allowed", manage_url: expect.stringContaining("/szamlazas?org=org_1"), next_step: expect.stringContaining("figala login") });
+  });
+});
+
+describe("no argument is dropped without a word", () => {
+  it("pause, resume, status and open take the project's name; two different names are an error", async () => {
+    const a = api();
+    expect((await run(["pause", "my-app", "--yes"], a)).out).toMatchObject({ project: "my-app", status: "paused" });
+    expect(a.of("POST", "/v1/projects/prj_9/pause")).toHaveLength(1);
+    expect((await run(["resume", "my-app", "--no-wait"], a)).code).toBe(0);
+    const k = await run(["pause", "my-app", "--project", "other", "--yes"], a);
+    expect([k.code, k.stderr]).toEqual([2, expect.stringContaining("two projects: my-app and --project other")]);
+    expect((await run(["pause", "nincs-ilyen", "--yes"], a)).code).not.toBe(0);
+    expect(a.of("POST", "/v1/projects/prj_9/pause")).toHaveLength(1);
+  });
+
+  it("an argument that the command does not read is a usage error before anything is called", async () => {
+    for (const [args, says] of [
+      [["restart", "web"], /figala restart does not take "web"; for a service write --service web/],
+      [["redeploy", "web"], /--service web/],
+      [["logs", "web"], /for a service write --service web, for a build log --build web/],
+      [["whoami", "x"], /does not take "x"\. Usage: figala whoami/],
+      [["pause", "a", "b", "--yes"], /does not take "b"\. Usage/],
+      [["services", "delete", "a", "b", "--yes"], /figala services delete does not take "b"\. Usage/],
+      [["db", "delete", "a", "b", "--yes"], /figala db delete does not take "b"\. Usage/],
+      [["domains", "remove", "a.com", "b.com", "--yes"], /does not take "b.com"/],
+      [["job", "run", "web", "--", "node", "x.js"], /figala job run does not take "web"; for a service write --service web/],
+      [["run", "web", "--", "npm", "start"], /figala run does not take "web"; for a service write --service web/],
+      [["transfer", "my-app", "anna@example.com", "--yes"], /one receiver/],
+    ] as const) {
+      const a = api(), r = await run([...args], a);
+      expect([args.join(" "), r.code]).toEqual([args.join(" "), 2]);
+      expect(r.stderr).toMatch(says);
+      expect(a.calls).toHaveLength(0);
+    }
+  });
+});
+
+describe("resume waits for the answer", () => {
+  it("the platform's 503 is still starting, the app's own answer ends the wait; --no-wait returns at once", async () => {
+    let n = 0;
+    const a = api({ "GET /": () => (++n < 3 ? new Response("starting", { status: 503 }) : new Response("no such page", { status: 404 })) });
+    const r = await run(["resume", "--project", "my-app"], a);
+    expect(r.out).toMatchObject({ project: "my-app", awake: true, answers: true, status: 404, url: "https://my-app.figala.app" });
+    expect([n, r.out.next_step]).toEqual([3, undefined]);
+    const b = await run(["resume", "--project", "my-app", "--no-wait"], api());
+    expect(b.out.answers).toBeUndefined();
+    expect(b.out.next_step).toMatch(/still starting.*figala logs/);
+  });
+  it("an app that never answers: the command ends and says where to look", async () => {
+    const r = await run(["resume", "--project", "my-app"], api({ "GET /": () => new Response("starting", { status: 503 }) }));
+    expect([r.code, r.out.answers]).toEqual([0, false]);
+    expect(r.out.next_step).toMatch(/figala status --project my-app/);
+  });
+});
+
 describe("the files of a bucket", () => {
   it("lists a folder, downloads without overwriting, uploads into a folder", async () => {
     const a = api(), f = folders();

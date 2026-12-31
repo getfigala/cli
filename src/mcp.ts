@@ -31,16 +31,28 @@ function inside(ctx: Ctx, folder: string | undefined) {
 }
 
 async function deployFolder(ctx: Ctx, a: A): Promise<A> {
-  const s = await startDeploy(ctx, { dir: inside(ctx, a.folder), project: a.project, service: a.service, env: a.environment });
-  const out: A = { deployment_id: s.r.deployment_id, build_id: s.r.build_id, ...(s.r.upload ? { files: s.r.upload.files } : {}), ...(s.r.variables_not_set ? { variables_not_set: s.r.variables_not_set } : {}), ...s.extra, next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
+  const s = await startDeploy(ctx, { dir: inside(ctx, a.folder), project: a.project, service: a.service, env: a.environment }, "mcp");
+  const out: A = { deployment_id: s.r.deployment_id, build_id: s.r.build_id, ...(s.r.upload ? { files: s.r.upload.files } : {}), ...(s.r.variables_not_set ? { variables_not_set: s.r.variables_not_set } : {}), ...(s.r.also ? { also: s.r.also } : {}), ...s.extra, next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
   const sb = s.extra.sandbox as { id: string; expires_at?: string } | undefined;
   if (sb?.id) {
     // Before sign-in: the claim link is for the user; deployment_status gives it again when the app is live.
     const c = await claimPart(ctx, s.api, sb);
     Object.assign(out, c.data, { next_step: `${c.say} Meanwhile call deployment_status with deployment_id and wait_seconds 50; when the app is live, it returns claim_url again, a new one if this has expired.` });
   }
+  if (s.r.also) out.next_step += ` The same folder also deploys ${s.r.also.map((x) => x.service).join(", ")} (also): check their deployment_id the same way.`;
+  // What the code asks for and could not be set up by itself (a migration that nobody runs): without it the first page fails.
+  if (Array.isArray(s.extra.warnings)) out.next_step += ` ${s.extra.warnings.join(" ")}`;
   if (s.r.variables_not_set) out.next_step += ` The page is built without the variables in variables_not_set: ask the user for their values, ${sb?.id ? `put them in figala.toml under ${envTable((s.extra.service as { name?: string } | undefined)?.name)}` : "set them with set_env"}, and deploy again.`;
   return out;
+}
+
+/** figala.toml of a folder. The usual miss is the wrong folder, or a file that was never written: say both, not ENOENT (F-12). */
+function readConfigFile(ctx: Ctx, folder: string | undefined) {
+  const file = resolve(inside(ctx, folder), "figala.toml");
+  try { return readFileSync(file, "utf8"); } catch {
+    throw new CliError(`no figala.toml in ${relative(ctx.root, resolve(file, "..")) || "the working folder"}`, EXIT.usage, { code: "config.not_found",
+      next_step: "Pass the text as config, or the folder that holds figala.toml as folder (relative to the working folder). figala.toml is optional: deploy works without one." });
+  }
 }
 
 /** A file to upload (a PDF for a document): from the working folder only. */
@@ -63,7 +75,7 @@ export async function localServer(mk: () => Ctx, version: string) {
 }
 
 export function localHandlers(mk: () => Ctx): Record<string, Handler> {
-  const shared = toolHandlers(mk, { side: "local", deployFolder, readConfig: (ctx, a) => readFileSync(resolve(inside(ctx, a.folder), "figala.toml"), "utf8"), readFile });
+  const shared = toolHandlers(mk, { side: "local", deployFolder, readConfig: (ctx, a) => readConfigFile(ctx, a.folder), readFile });
   return {
     ...shared,
     login: async () => {

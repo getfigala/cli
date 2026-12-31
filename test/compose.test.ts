@@ -112,6 +112,15 @@ services:
     expect(JSON.stringify(r)).not.toMatch(/sk_live_abc123|mailpw99|rabbitpw/);
   });
 
+  it("the key of a known provider is a secret under any name", () => {
+    const r = run(`
+services:
+  web: { image: "a/b:1.0", ports: ["3000"], environment: { FIZETES: "sk_test_51AbCdEfGhIjKl", BILLING_KEY_ID: "rk_live_51AbCdEf", ROLE: "AKIAIOSFODNN7EXAMPLE", PUBLIC_KEY: "pk_test_51AbCdEf", ASK_LIVE: "ask_live_support" } }`);
+    expect(r.set_after).toEqual({ web: ["FIZETES", "BILLING_KEY_ID", "ROLE"] });
+    expect(r.t.services.web.env).toEqual({ PUBLIC_KEY: "pk_test_51AbCdEf", ASK_LIVE: "ask_live_support" });
+    expect(JSON.stringify(r)).not.toMatch(/sk_test_51|rk_live_51|AKIAIOSFODNN7EXAMPLE/);
+  });
+
   it("a variable shared by two services stays one value: generated once, referenced by the other; the database's own too", () => {
     const r = run(`
 services:

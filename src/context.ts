@@ -23,6 +23,8 @@ export interface Ctx {
   fetch: typeof fetch;
   /** For addresses outside the API. The remote MCP server calls the API inside its own process, so there the two differ. */
   outside?: typeof fetch;
+  /** The address of the dashboard, when it does not follow from the API's address (the remote MCP server's is internal). */
+  panel?: string;
   sleep: (ms: number) => Promise<void>;
   /** All of stdin (for a secret value: never from the command line, where other processes see it). */
   readStdin(): Promise<string>;
@@ -114,7 +116,13 @@ export function tomlProject(root: string): string | null {
 
 export interface ProjectSummary { id: string; slug: string; name: string; plan: string; url: string; status: string;
   /** Agencies: the client's organization the project lives in, and the client it belongs to. */
-  organization?: { id: string; slug: string; name: string }; client?: { id: string; name: string } }
+  organization?: { id: string; slug: string; name: string }; client?: { id: string; name: string };
+  /** A live app of it answers with an error on its address. */
+  hint?: Hint & { service: string } }
+
+/** A live app whose address answers with an error, and what the scan of its last build found (API 0.4.5 and newer). */
+export interface Hint { code: string; url: string; status: number | null; message: string; fix: string[] }
+export interface Security { secrets: number; critical_vulnerabilities: number; files: string[]; more_files: number; message: string; url: string }
 
 /** All projects of the organization (following the cursor); for an agency its connected clients' projects too. */
 export async function listProjects(api: Api): Promise<ProjectSummary[]> {
@@ -122,7 +130,7 @@ export async function listProjects(api: Api): Promise<ProjectSummary[]> {
   let cursor: string | undefined;
   for (let i = 0; i < 50; i++) {
     const r = await api.request<ProjectSummary[]>("GET", "/v1/projects", { query: { limit: 100, cursor, include: "clients" } });
-    all.push(...(r.data ?? []).map(({ organization, client, ...p }) => ({ ...p, ...(organization ? { organization } : {}), ...(client ? { client } : {}) })));
+    all.push(...(r.data ?? []).map(({ organization, client, hint, ...p }) => ({ ...p, ...(hint ? { hint } : {}), ...(organization ? { organization } : {}), ...(client ? { client } : {}) })));
     cursor = r.body?.next_cursor ?? undefined;
     if (!cursor) break;
   }
@@ -135,13 +143,24 @@ export async function findProject(api: Api, idOrSlug: string): Promise<ProjectSu
 }
 
 export interface Overview { id: string; slug: string; url: string; status?: string; services: Array<{ id: string; name: string; type: string; primary: boolean; urls: string[]; environment_id: string;
-  live_deployment_id: string | null; last_deployment: { id: string; status: string; failure: { code: string | null; message: string | null } | null } | null }>;
+  live_deployment_id: string | null; last_deployment: { id: string; status: string; failure: { code: string | null; message: string | null } | null } | null; hint?: Hint | null; security?: Security | null;
+  /** The process stopped by itself and was started again (the live version); a cron service's last finished run. */
+  last_restart?: { at: string; reason: string; exit_code: number | null; memory_limit_mb: number | null; count_24h: number; message: string; fix: string } | null;
+  last_run?: { status: string; started_at: string | null; finished_at: string; exit_code: number | null; message: string | null } | null }>;
   environments: Array<{ id: string; name: string; kind: string; protection?: string }>;
   suspended?: { reason: string; not_free: string[] | null } | null;
   /** A plan that is ordered already: it waits for its first day, or for its first payment. */
   pending_plan?: { plan: string; starts_at: string } | null; pending_payment?: { plan: string; pay_by: string | null } | null }
 
 export const overview = async (api: Api, projectId: string) => (await api.request<Overview>("GET", `/v1/projects/${projectId}`)).data;
+
+const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
+/** What happened to a live service since it went live: a stop in the last day, a scheduled run that failed. Null when all is well. */
+export function trouble(s: Overview["services"][number]): { what: string; next: string } | null {
+  if (s.last_run?.status === "failed" && s.last_run.message) return { what: `${s.last_run.message} (${utc(s.last_run.finished_at)})`, next: "The log of the service has the lines of that run; the next run starts on its schedule." };
+  const r = s.last_restart;
+  return r && r.count_24h > 0 ? { what: `${r.message} (${utc(r.at)})`, next: r.fix } : null;
+}
 
 const STOPPED: Record<string, string> = {
   payment_overdue: "an invoice of the organization is still open. The user pays it on the Billing page of the dashboard; then the project starts again by itself.",

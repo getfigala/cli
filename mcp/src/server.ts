@@ -23,6 +23,17 @@ export interface BuildOptions {
   agency?: boolean;
 }
 
+/**
+ * The input schema with a closed list of parameters: an unknown one is an error that names the right ones, instead of being dropped (F-12:
+ * validate_config with `content` looked for a file, because the parameter is `config`). A tool without parameters stays open: some
+ * clients send a dummy one there.
+ */
+const closed = (def: ToolDef): z.ZodObject => {
+  const names = Object.keys(def.input.shape);
+  return names.length ? z.strictObject(def.input.shape, { error: (i) => i.code === "unrecognized_keys"
+    ? `unknown parameter ${(i as unknown as { keys: string[] }).keys.map((k) => `"${k}"`).join(", ")}; ${def.name} takes: ${names.join(", ")}` : undefined }) : def.input;
+};
+
 const confirmSchema = z.object({ confirm: z.boolean().meta({ title: "Yes, go ahead" }) });
 
 /** An error from a handler as a tool error: the message, and its data (code, next_step, links) when it has some. */
@@ -47,7 +58,7 @@ export function buildServer(o: BuildOptions): McpServer {
     server.registerTool(def.name, {
       title: def.title,
       description: def.description,
-      inputSchema: def.input,
+      inputSchema: closed(def),
       annotations: { title: def.title, readOnlyHint: def.readOnly, ...(def.readOnly ? {} : { destructiveHint: !!def.destructive || !!def.overwrites }),
         ...(def.idempotent ? { idempotentHint: true } : {}), openWorldHint: !!def.openWorld },
       ...(def.human ? { _meta: { "anthropic/requiresUserInteraction": true } } : {}),

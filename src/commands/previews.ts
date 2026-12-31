@@ -9,7 +9,8 @@ import { type Api, apiError } from "../api.ts";
 import { type Ctx, currentProject, signedIn } from "../context.ts";
 import { CliError, EXIT, table, UsageError } from "../output.ts";
 
-type Env = { id: string; name: string; kind: string; preview?: { pr_number: number; status: string; from_fork: boolean; title: string | null; sleeping: boolean; protection: string } };
+type Env = { id: string; name: string; kind: string; preview?: { pr_number: number; status: string; from_fork: boolean; title: string | null; sleeping: boolean; protection: string;
+  config?: { error: string | null; left_out: string[]; changes_on_merge: string[] } | null } };
 
 async function previewEnvs(api: Api, projectId: string) {
   return ((await api.request<Env[]>("GET", `/v1/projects/${projectId}/environments`)).data ?? []).filter((e) => e.kind === "preview");
@@ -28,7 +29,11 @@ export async function previews(ctx: Ctx, sub: string | undefined, args: string[]
   switch (sub ?? "list") {
     case "list": {
       const rows = list.map((e) => ({ name: e.name, pr: e.preview?.pr_number, status: e.preview?.status, fork: e.preview?.from_fork, sleeping: e.preview?.sleeping, protection: e.preview?.protection, title: e.preview?.title }));
-      ctx.out.result({ previews: list }, table(rows, ["name", "status", "sleeping", "protection", "title"]) || "No previews: open a pull request on the connected repository.");
+      // The pull request's own figala.toml: why it was not built, and what is missing from the preview on purpose.
+      const notes = list.flatMap((e) => { const c = e.preview?.config; return c?.error ? [`${e.name}: not built. ${c.error.replace(/^plan: /, "").replaceAll("\n", "\n  ")}`] : (c?.left_out ?? []).map((x) => `${e.name}: not in the preview: ${x}`); });
+      const broken = list.filter((e) => e.preview?.config?.error && !e.preview.config.error.startsWith("plan: "));
+      ctx.out.result({ previews: list, ...(broken.length ? { next_step: `Fix figala.toml on the branch of ${broken.map((e) => e.name).join(", ")} and push: production would refuse it after the merge.` } : {}) },
+        [table(rows, ["name", "status", "sleeping", "protection", "title"]) || "No previews: open a pull request on the connected repository.", ...notes].join("\n"));
       return EXIT.ok;
     }
     case "approve": case "sleep": case "wake": {

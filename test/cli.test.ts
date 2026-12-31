@@ -127,6 +127,12 @@ describe("deploy before sign-in (sandbox)", () => {
       expect(r.reads).toBeLessThan(15);
       expect(r.stderr.split("\n").filter((l) => /warning/i.test(l) && l.includes("It listens on localhost"))).toHaveLength(1);
     });
+    it("what the health check sees from outside can still be a slow start: an agent waits two minutes for it, then acts on it", async () => {
+      const r = await go((n) => ({ status: "starting", hint: hint("start.refused") }));
+      expect(r.out.error).toMatchObject({ code: "deploy.not_answering", hint: { code: "start.refused" }, next_step: expect.stringMatching(/^Listen on 0\.0\.0\.0\./) });
+      expect([r.reads > 40, r.reads < 45]).toEqual([true, true]);
+      expect((await go((n) => (n < 35 ? { status: "starting", hint: hint("start.status") } : { status: "live" }))).code).toBe(0);
+    });
     it("waits on when the hint goes away, when it is only a known error in the log, and in CI", async () => {
       const live = (n: number, h: unknown) => (n < 20 ? { status: "starting", hint: h } : { status: "live" });
       expect((await go((n) => live(n, n > 2 && n < 6 ? hint("start.not_reachable") : null))).code).toBe(0);
@@ -135,6 +141,36 @@ describe("deploy before sign-in (sandbox)", () => {
     });
   });
 
+  it("says which part of the build runs, that a first build is slower, and at the end where the time went", async () => {
+    const st = (...x: Array<[string, number]>) => x.map(([name, seconds], i) => ({ name, seconds, running: i === x.length - 1 }));
+    const states = [{ status: "queued", stages: st(["queued", 2]) }, { status: "building", cold_build: true, stages: st(["queued", 3], ["source", 1]) }, { status: "building", cold_build: true, stages: st(["queued", 3], ["source", 2], ["build", 40]) },
+      { status: "live", cold_build: true, stages: [{ name: "queued", seconds: 3.2, running: false }, { name: "source", seconds: 0.4, running: false }, { name: "build", seconds: 82, running: false }, { name: "start", seconds: 11, running: false }] }];
+    let n = 0;
+    const api = fakeApi({ ...sandboxRoutes(), "GET /v1/deployments/dep_1": () => json({ data: { id: "dep_1", ...states[Math.min(n++, states.length - 1)] } }) });
+    const r = await run(["deploy", "--json"], api);
+    expect(r.stderr).toContain("deployment dep_1: queued\n");
+    expect(r.stderr).toContain("deployment dep_1: building: fetching the source\n");
+    expect(r.stderr).toContain("deployment dep_1: building: installing and building\n");
+    expect(r.stderr.match(/has no cache yet/g)).toHaveLength(1);
+    expect(r.out.stages.map((s: { name: string }) => s.name)).toEqual(["queued", "source", "build", "start"]);
+    n = 3;
+    expect((await run(["deploy"], api)).stdout).toContain("It took 1 min 37 s: waiting 3 s, build 82 s, start 11 s.");
+    expect(r.out.cold).toBe(true);
+  });
+  it("the ready image waits: only the platform's reason names a migration, and the summary says what the wait was", async () => {
+    const st = (...x: string[]) => x.map((name, i) => ({ name, seconds: 5, running: i === x.length - 1 }));
+    const held = 'the image is ready; it starts after the pre-deploy command of "web", which runs first for this commit';
+    const states = [{ status: "building", stages: st("queued", "build", "wait") }, { status: "building", reason: held, stages: st("queued", "build", "wait") },
+      { status: "live", cold_build: false, stages: st("queued", "build", "wait", "start") }];
+    let n = 0;
+    const api = fakeApi({ ...sandboxRoutes(), "GET /v1/deployments/dep_1": () => json({ data: { id: "dep_1", ...states[Math.min(n++, states.length - 1)] } }) });
+    const r = await run(["deploy", "--json"], api);
+    expect(r.stderr).toContain("deployment dep_1: building: the image is ready\n");
+    expect(r.stderr).toContain(`deployment dep_1: building: ${held}\n`);
+    expect(r.out.cold).toBe(false);
+    n = 2;
+    expect((await run(["deploy"], api)).stdout).toContain("waiting to start 5 s");
+  });
   it("a live address that answers with an error: the platform's hint is in the result, and the deployment is still a success", async () => {
     const hint = { url: "https://x.figala.app/", status: 502, message: "Right after going live, https://x.figala.app/ answered 502.", fix: ["Check the port."] };
     const api = fakeApi({ ...sandboxRoutes(), "GET /v1/deployments/dep_1": () => json({ data: { id: "dep_1", status: "live", hint } }) });
@@ -452,6 +488,37 @@ describe("deploy signed in", () => {
     expect(JSON.parse(readFileSync(join(dir, ".figala", "project.json"), "utf8"))).toMatchObject({ project_id: "prj_9" });
   });
 
+  describe("a folder with several services in figala.toml", () => {
+    const TOML = '[services.web]\nprimary = true\n\n[services.nightly]\ntype = "cron"\nschedule = "0 3 * * *"\ncommand = "node nightly.js"\n\n[services.cache]\ntype = "image"\nimage = "valkey:9"\n';
+    const svc = (id: string, name: string, type: string, env = "env_9") => ({ id, name, type, primary: name === "web", urls: name === "web" ? ["https://my-app.figala.app"] : [], environment_id: env, live_deployment_id: null, last_deployment: null });
+    const routes = (nightly: "live" | "failed"): Record<string, Handler> => ({ ...signedRoutes("live"),
+      "GET /v1/projects": () => json({ data: [{ id: "prj_9", slug: "my-app", name: "my-app", plan: "free", url: "https://my-app.figala.app", status: "active" }], next_cursor: null }),
+      "PUT /v1/projects/prj_9/config": () => json({ data: { requires: "rebuild", changes: [], warnings: [], deployments: [], image_errors: [] } }),
+      // The preview's own nightly and a service that the file does not have are not part of it.
+      "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "https://my-app.figala.app", environments: [], services: [svc("svc_9", "web", "web"), svc("svc_n", "nightly", "cron"), svc("svc_c", "cache", "image"), svc("svc_p", "nightly", "cron", "env_pr"), svc("svc_o", "old", "worker")] } }),
+      "POST /v1/services/svc_9/builds": (c) => json({ data: { id: "bld_1", deployment_id: "dep_1", ...((c.body as { with_services?: string[] }).with_services ? { also: [{ service_id: "svc_n", service: "nightly", build_id: "bld_n", deployment_id: "dep_n" }] } : {}) } }, 202),
+      "GET /v1/deployments/dep_n": () => json({ data: { id: "dep_n", status: nightly, reason: null, failure: nightly === "failed" ? { code: "deploy.crash_loop", message: "the command exits" } : null } }) });
+    const go = (api: ReturnType<typeof fakeApi>, args: string[] = []) => { writeFileSync(join(dir, "figala.toml"), TOML); return run(["deploy", "--project", "my-app", ...args, "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" }); };
+
+    it("one upload deploys all that are built from the folder; the result says how each ended", async () => {
+      const api = fakeApi(routes("live")), r = await go(api);
+      expect(r.code, r.stderr).toBe(0);
+      expect(api.of("POST", "/v1/services/svc_9/builds")[0]!.body).toEqual({ upload_id: "upl_9", deploy: true, with_services: ["svc_n"] });
+      expect(r.out).toMatchObject({ status: "live", also: [{ service: "nightly", status: "live", deployment_id: "dep_n" }] });
+      expect(api.of("POST", "/v1/services/svc_9/uploads")).toHaveLength(1);
+    });
+    it("--service deploys only that one", async () => {
+      const api = fakeApi(routes("live")), r = await go(api, ["--service", "web"]);
+      expect(api.of("POST", "/v1/services/svc_9/builds")[0]!.body).toEqual({ upload_id: "upl_9", deploy: true });
+      expect(r.out.also).toBeUndefined();
+    });
+    it("the site is live and the cron failed: exit code 1, and the next step names the cron", async () => {
+      const r = await go(fakeApi(routes("failed")));
+      expect([r.code, r.out.status]).toEqual([1, "live"]);
+      expect(r.out.next_step).toMatch(/^nightly is not live \(failed: the command exits\)\. Read why with `figala logs --service nightly`/);
+    });
+  });
+
   it("live and answering an error: the output says what it answers and what to do; a page that works, a redirect, a sign-in or nobody there say nothing", async () => {
     const live = async (r: () => Response) => {
       f2();
@@ -494,6 +561,42 @@ describe("deploy signed in", () => {
     expect(put.raw?.toString("utf8")).toContain("[databases.db]");
     const sorrend = api.calls.map((c) => `${c.method} ${c.path}`);
     expect(sorrend.indexOf("PUT /v1/projects/prj_9/config")).toBeLessThan(sorrend.indexOf("POST /v1/services/svc_9/uploads"));
+  });
+
+  // The case study of 2026-12-30: an app with a migration went live without its tables, and the first page answered 500 (F-01, F-08).
+  it("without a figala.toml the first deployment gets the database and the migration its code asks for; the file is not written", async () => {
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ dependencies: { pg: "^8" }, scripts: { start: "node server.js", "db:migrate": "node migrate.js" } }));
+    let config = "";
+    const base = signedRoutes("live"), api = fakeApi({ ...base, "PUT /v1/projects/prj_9/config": (c, u) => { config = `${u.search}\n${c.raw!.toString("utf8")}`; void base["POST /v1/projects/prj_9/services"]!(c, u); return json({ data: { changes: ["web: new web service", "db: new postgres database"], warnings: [], requires: "none" } }); } });
+    const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code, r.stdout + r.stderr).toBe(0);
+    expect(config).toBe('?with_deploy=true\n[services.web]\ntype = "web"\nprimary = true\npredeploy = "node migrate.js"\n\n[databases.db]\nengine = "postgres"\n');
+    expect(r.out).toMatchObject({ status: "live", set_up: { database: "pg in package.json", predeploy: "node migrate.js" } });
+    expect(r.out).not.toHaveProperty("config");
+    expect(api.of("POST", "/v1/projects/prj_9/services")).toHaveLength(0);
+    expect(existsSync(join(dir, "figala.toml"))).toBe(false);
+    // The next deployment sets nothing up again: the service is there, its settings are the user's.
+    expect((await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" })).out).not.toHaveProperty("set_up");
+    expect(api.of("PUT", "/v1/projects/prj_9/config")).toHaveLength(1);
+  });
+
+  it("a database the platform refuses does not stop the deployment; it says why", async () => {
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ dependencies: { pg: "^8" }, scripts: { start: "node server.js" } }));
+    const api = fakeApi({ ...signedRoutes("live"), "PUT /v1/projects/prj_9/config": () => json({ error: { code: "database.quota", message: "The project has no room for a database." } }, 422) });
+    const r = await run(["deploy", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain("the app asks for Postgres (pg in package.json), and it could not be created: The project has no room for a database.");
+    expect(api.of("POST", "/v1/projects/prj_9/services")).toHaveLength(1);
+  });
+
+  it("the first page answers 500 and nothing runs the migration: next_step is the exact command", async () => {
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ dependencies: { pg: "^8" }, scripts: { start: "node server.js", "db:migrate": "node migrate.js" } }));
+    const base = signedRoutes("live");
+    const api = fakeApi({ ...base, "GET /": () => new Response("Internal Server Error", { status: 500 }), "GET /v1/services/svc_9": () => json({ data: { id: "svc_9", predeploy_cmd: null } }),
+      "GET /v1/environments/env_9/variables": () => json({ data: [{ key: "DATABASE_URL" }] }) });
+    await base["POST /v1/projects"]!({} as never, new URL(API)); await base["POST /v1/projects/prj_9/services"]!({} as never, new URL(API));
+    const r = await run(["deploy", "--project", "my-app", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.out).toMatchObject({ status: "live", first_answer: { status: 500 }, next_step: 'The tables are made by `node migrate.js` (the db:migrate script in package.json), and nothing runs it here: `figala redeploy --predeploy "node migrate.js"`.' });
   });
 
   it("an invalid figala.toml stops before the upload with every error", async () => {
@@ -742,7 +845,7 @@ describe("logs", () => {
       services: [{ id: "svc_9", name: "web", type: "web", primary: true, urls: [], environment_id: "e", live_deployment_id: null, last_deployment: { id: "dep_1", status: "failed", failure: null } }] } }),
     "GET /v1/services/svc_9/logs": () => json({ data: [{ time: "t2", pod: "p", container: "c", message: "second" }, { time: "t1", pod: "p", container: "c", message: "first" }], since: "s", until: "u" }),
     "GET /v1/deployments/dep_1": () => json({ data: { id: "dep_1", build_id: "bld_7" } }),
-    "GET /v1/builds/bld_7/logs": (_c, url) => sse([["status", { status: "failed" }], ["line", { container: "build", n: 1, t: "npm ci" }], ["line", { container: "build", n: 2, t: "npm ERR! missing" }],
+    "GET /v1/builds/bld_7/logs": (_c, url) => sse([["status", { status: "failed" }], ["line", { container: "build", n: 1, t: "npm ci", time: "2026-12-31T12:44:28.123Z" }], ["line", { container: "build", n: 2, t: "npm ERR! missing" }],
       ["end", { status: url.searchParams.get("follow") === "true" ? "failed" : "failed" }]]),
     "GET /v1/services/svc_9/logs/stream": () => sse([["line", { time: "t3", pod: "p", container: "c", message: "live" }], ["end", {}]]),
   });
@@ -757,10 +860,12 @@ describe("logs", () => {
   it("--build reads the last deployment's build log; -f prints NDJSON and exits 1 for a failed build", async () => {
     writeFileSync(join(dir, "figala.toml"), 'project = "my-app"\n');
     const r = await run(["logs", "--build", "--json"], fakeApi(routes()), { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
-    expect(r.out).toMatchObject({ build_id: "bld_7", status: "failed", lines: [{ t: "npm ci" }, { t: "npm ERR! missing" }] });
+    expect(r.out).toMatchObject({ build_id: "bld_7", status: "failed", lines: [{ t: "npm ci", time: "2026-12-31T12:44:28.123Z" }, { t: "npm ERR! missing" }] });
+    // As text the time of day (UTC) is in front; an older log has none.
+    expect((await run(["logs", "--build"], fakeApi(routes()), { FIGALA_TOKEN: "fgl_abcdefghijklmnop" })).stdout).toBe("12:44:28 npm ci\nnpm ERR! missing\n");
     const f = await run(["logs", "--build", "-f", "--json"], fakeApi(routes()), { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
     expect(f.code).toBe(1);
-    expect(f.lines.map((l) => JSON.parse(l))).toEqual([{ container: "build", n: 1, t: "npm ci" }, { container: "build", n: 2, t: "npm ERR! missing" }, { event: "end", build_id: "bld_7", status: "failed" }]);
+    expect(f.lines.map((l) => JSON.parse(l))).toEqual([{ container: "build", n: 1, t: "npm ci", time: "2026-12-31T12:44:28.123Z" }, { container: "build", n: 2, t: "npm ERR! missing" }, { event: "end", build_id: "bld_7", status: "failed" }]);
   });
 
   it("-f follows the runtime log", async () => {
@@ -854,6 +959,47 @@ describe("packing and the rest", () => {
     const r = await run(["status", "--json"], fakeApi({}));
     expect(r.code).toBe(3);
     expect(r.out.error.next_step).toMatch(/figala deploy/);
+  });
+
+  it("status and projects: a live app whose address answers with an error, with the exact command, and what the scan of the build found", async () => {
+    const hint = { code: "live.address", url: "https://my-app.figala.app/", status: 500, message: "The app is live, and https://my-app.figala.app/ answers 500. The app starts and fails on the first page.", fix: ["Read the runtime log.", "Second."] };
+    const security = { secrets: 1, critical_vulnerabilities: 0, files: ["src/config.ts"], more_files: 0, message: "The build scan found 1 possible secret in the code.", url: "https://figala.dev/dashboard/dev/my-app/web/biztonsag" };
+    const proj = { id: "prj_9", slug: "my-app", name: "my-app", plan: "pro", url: "https://my-app.figala.app", status: "active" };
+    const api = fakeApi({
+      "GET /v1/me": () => json({ data: { user: { email: "dev@example.com", name: "Dev" }, organization: { id: "org_1", slug: "dev" }, organizations: [{ id: "org_1", slug: "dev", role: "owner" }], auth: { type: "api_token", scopes: ["admin", "deploy", "read"] } } }),
+      "GET /v1/projects": () => json({ data: [{ ...proj, hint: { ...hint, service: "web" } }, { ...proj, id: "prj_8", slug: "other", hint: null }], next_cursor: null }),
+      "GET /v1/projects/prj_9": () => json({ data: { ...proj, environments: [{ id: "env_9", name: "prod", kind: "production" }], services: [{ id: "svc_9", name: "web", type: "web", primary: true, urls: [proj.url], environment_id: "env_9", live_deployment_id: "dep_2",
+        last_deployment: { id: "dep_2", status: "live", failure: null }, hint, security }] } }),
+      "GET /v1/services/svc_9/detect": () => json({ data: { detected: { database: { from: "package.json" }, migration: { command: "npm run db:migrate", from: "package.json", sure: true }, migrates_at_start: null, sql_folder: null, health: null }, config_file: false, database_url: true, predeploy: null } }),
+    });
+    const r = await run(["status", "--project", "my-app", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(r.code).toBe(0);
+    expect(r.out.services[0]).toMatchObject({ hint: { status: 500 }, security: { secrets: 1 } });
+    expect(r.out.next_step).toMatch(/^web: .*figala redeploy.*--predeploy "npm run db:migrate"/);
+    const l = await run(["projects", "--json"], api, { FIGALA_TOKEN: "fgl_abcdefghijklmnop" });
+    expect(l.out.projects[0].hint).toMatchObject({ service: "web", status: 500 });
+    expect(l.out.projects[1]).not.toHaveProperty("hint");
+  });
+
+  it("status and services: a process that stopped and a failed scheduled run are said next to the state, with what to do", async () => {
+    const proj = { id: "prj_9", slug: "my-app", name: "my-app", plan: "pro", url: "https://my-app.figala.app", status: "active" };
+    const svc = { type: "web", primary: true, urls: [proj.url], environment_id: "env_9", live_deployment_id: "dep_2", last_deployment: { id: "dep_2", status: "live", failure: null } };
+    const api = fakeApi({
+      "GET /v1/me": () => json({ data: { user: { email: "dev@example.com", name: "Dev" }, organization: { id: "org_1", slug: "dev" }, organizations: [{ id: "org_1", slug: "dev", role: "owner" }], auth: { type: "api_token", scopes: ["admin", "deploy", "read"] } } }),
+      "GET /v1/projects": () => json({ data: [proj], next_cursor: null }),
+      "GET /v1/projects/prj_9": () => json({ data: { ...proj, environments: [{ id: "env_9", name: "prod", kind: "production" }], services: [
+        { ...svc, id: "svc_9", name: "web", last_restart: { at: "2026-12-31T13:24:12.000Z", reason: "exited", exit_code: 1, memory_limit_mb: null, count_24h: 2, message: "The process stopped and was started again 2 times in the last 24 hours. The last time it stopped with exit code 1.", fix: "The log shows the last lines before the stop." } },
+        { ...svc, id: "svc_8", name: "nightly", type: "cron", primary: false, urls: [], last_run: { status: "failed", started_at: null, finished_at: "2026-12-31T03:00:05.000Z", exit_code: 3, message: "The last scheduled run failed: exit code 3." } }] } }),
+    });
+    const T = { FIGALA_TOKEN: "fgl_abcdefghijklmnop" };
+    const j = await run(["status", "--project", "my-app", "--json"], api, T);
+    expect(j.out.services).toMatchObject([{ last_restart: { count_24h: 2 } }, { last_run: { status: "failed" } }]);
+    const h = await run(["status", "--project", "my-app"], api, T);
+    expect(h.stdout).toMatch(/2 times in the last 24 hours.*\n\s+The log shows the last lines/);
+    expect(h.stdout).toMatch(/The last scheduled run failed: exit code 3\. \(2026-12-31 03:00/);
+    const l = await run(["services", "--project", "my-app", "--json"], api, T);
+    expect(l.out.services).toMatchObject([{ name: "web", problem: expect.stringContaining("2 times"), next_step: "The log shows the last lines before the stop." }, { name: "nightly", problem: expect.stringContaining("exit code 3") }]);
+    expect((await run(["services", "--project", "my-app"], api, T)).stdout).toMatch(/\nweb \(prod\): The process stopped/);
   });
 
   it("the version, and help as JSON for agents", async () => {

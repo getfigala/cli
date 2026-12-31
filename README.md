@@ -5,9 +5,9 @@ links projects. It works the same for people and for AI agents: an agent gets JS
 code that says what to do next.
 
 ```bash
-npx figala deploy          # works without an account: the app runs for one hour, only its claimer can see it
-npx figala claim           # a link for the user to keep the app
-npx figala login           # sign in (device code); for an agent it prints the link and exits with 3
+npx figala@latest deploy          # works without an account: the app runs for one hour, only its claimer can see it
+npx figala@latest claim           # a link for the user to keep the app
+npx figala@latest login           # sign in (device code); for an agent it prints the link and exits with 3
 ```
 
 Node.js 22 or newer for `npx`. Without Node: `curl -fsSL https://figala.dev/install.sh | sh` (Linux, macOS; on Alpine
@@ -18,7 +18,7 @@ and other musl systems `apk add libstdc++ libgcc` first), or `brew install getfi
 
 | Command | What it does |
 |---|---|
-| `figala deploy [folder]` | Packs the folder (without `.git`, `node_modules`, `.env*`, what `.gitignore` and `.figalaignore` exclude, and symbolic links), uploads it, builds and deploys it, and waits until it is live. Signed in, it creates the project and a `web` service when they do not exist yet. On failure the error carries the platform's explanation and the fix. |
+| `figala deploy [folder]` | Packs the folder (without `.git`, `node_modules`, `.env*`, what `.gitignore` and `.figalaignore` exclude, and symbolic links), uploads it, builds and deploys it, and waits until it is live. Signed in, it creates the project and a `web` service when they do not exist yet; with a `figala.toml` it deploys every service that is built from the folder (`--service` for one). On failure the error carries the platform's explanation and the fix. |
 | `figala claim [--status \| --wait]` | The claim link of a deployment made before sign-in. |
 | `figala login [--continue] [--with-token]` | Device-code sign-in, or an `fgl_` API token from stdin. |
 | `figala logout` | Removes the stored credentials. |
@@ -29,11 +29,13 @@ and other musl systems `apk add libstdc++ libgcc` first), or `brew install getfi
 | `figala init` | Writes `figala.toml` from the folder's Docker Compose file (`--from <file>` for another one), or from what the folder looks like. |
 | `figala config [show \| apply [file]]` | The project's live settings as `figala.toml`, or change them from a file; `--dry-run` shows what would change. |
 | `figala link [project]` | Links the folder to a project. |
-| `figala status` | The project's services and their deployments. |
+| `figala status [project]` | The project's services and their deployments. |
 | `figala logs [-f] [--since 1h] [-q text]` | The service's log; `--build` for the build log. With `--json`, `-f` prints one JSON object per line. |
-| `figala open [--print]` | Opens the app's address. |
+| `figala open [project] [--print]` | Opens the app's address. |
 | `figala env [list \| set \| unset \| pull \| push]` | Variables of the service, environment, project or organization (`--scope`). A new variable is secret (its value never comes back) unless `--plain` or a public prefix (`NEXT_PUBLIC_`, `VITE_`, …); `--stdin` keeps a value out of the process list. |
-| `figala redeploy` | Deploys the live version again without a build, so new variables take effect. |
+| `figala redeploy [--predeploy "<command>"]` | Deploys the live version again without a build, so new variables take effect; with `--predeploy` it runs the command first (the migration that creates the tables). |
+| `figala usage` | This month's build minutes, traffic, logs and app email against the limits, and the free plan's awake hours. |
+| `figala billing` | What the organization pays for, when it renews or ends, an unpaid invoice, and the page to pay, change or cancel. Read only. |
 | `figala deployments`, `figala rollback [id]` | The deployments; back to an earlier live one (asks first). |
 | `figala restart`, `figala scale <n>` | Rolling restart; 0-10 instances (0 asks first). |
 | `figala job run -- <command>` | A one-off job with the live version's image and variables; its log follows, the exit code says whether it succeeded. |
@@ -45,7 +47,7 @@ and other musl systems `apk add libstdc++ libgcc` first), or `brew install getfi
 | `figala buckets [files \| get \| put \| delete]` | File storage: browse, download, upload. |
 | `figala wp -- <arguments>` | WP-CLI on a WordPress service, in a one-off job. |
 | `figala protection [on \| off]` | Who can open the app: your organization or everyone. |
-| `figala pause`, `resume`, `rename <name>`, `check-name <name>` | A free project: stop it, start it again, change its address. |
+| `figala pause [project]`, `resume [project]`, `rename <name>`, `check-name <name>` | A free project: stop it, start it again, change its address. |
 | `figala notifications [connect \| test \| on \| off]` | Slack, Discord, Telegram and email: which event goes where. |
 | `figala members` | Who is in the organization, with which role. |
 | `figala transfer <organization or email>` | Hands the project over: they accept it, and it is theirs without downtime. |
@@ -76,6 +78,8 @@ commands. Documents, reports and the launch invitation go out only with `--yes`.
   `CODEX_*`, …). `FIGALA_OUTPUT=text` or `json` overrides it. Messages and progress go to stderr.
 - Exit codes: `0` success, `1` error, `2` usage error, `3` sign-in needed. An error's JSON has `code`, `message`,
   `next_step` and `retryable`.
+- A word that a command does not read is a usage error, so a name never goes missing: `figala restart web` says to write
+  `--service web`.
 - No prompts without a terminal, in CI, under an agent, or with `--no-input`.
 - A destructive step (rollback, delete, a writing query, 0 instances) needs `--yes`. Without it an agent gets exit code 2
   with `confirmation_required`: it asks the user, then runs the command again with `--yes`.

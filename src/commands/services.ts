@@ -2,7 +2,7 @@
 // figala.toml); deleting asks first (exit 2 for an agent until the user decides). Deleting stops the service and frees its
 // address; a service with custom domains cannot be deleted (remove the domains first); its volume is kept for 7 days and
 // the name stays reserved until then (D87).
-import { type Ctx, confirm, pickEnvironment, projectTarget } from "../context.ts";
+import { type Ctx, confirm, pickEnvironment, projectTarget, trouble } from "../context.ts";
 import { CliError, EXIT, table, UsageError } from "../output.ts";
 
 export async function services(ctx: Ctx, args: string[], flags: { project?: string | undefined; env?: string | undefined; yes: boolean }) {
@@ -12,8 +12,9 @@ export async function services(ctx: Ctx, args: string[], flags: { project?: stri
   switch (sub ?? "list") {
     case "list": {
       const rows = o.services.filter((s) => !flags.env || s.environment_id === pickEnvironment(o, flags.env).id)
-        .map((s) => ({ name: s.name, environment: envName(s.environment_id), type: s.type, status: s.last_deployment?.status ?? "", url: s.urls[0] ?? "", id: s.id }));
-      ctx.out.result({ services: rows }, table(rows, ["name", "environment", "type", "status", "url"]) || "No services yet: `figala deploy`.");
+        .map((s) => { const t = trouble(s); return { name: s.name, environment: envName(s.environment_id), type: s.type, status: s.last_deployment?.status ?? "", url: s.urls[0] ?? "", id: s.id, ...(t ? { problem: t.what, next_step: t.next } : {}) }; });
+      const bad = rows.flatMap((r) => ("problem" in r ? [`${r.name} (${r.environment}): ${r.problem} ${r.next_step}`] : []));
+      ctx.out.result({ services: rows }, [table(rows, ["name", "environment", "type", "status", "url"]) || "No services yet: `figala deploy`.", ...bad].join("\n"));
       return EXIT.ok;
     }
     case "delete": {

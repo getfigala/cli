@@ -143,9 +143,12 @@ export async function db(ctx: Ctx, sub: string | undefined, args: string[], flag
       return EXIT.ok;
     }
     case "create": {
+      // `figala db create analytics`: the name; dropped without a word, the database came to life as `db`.
+      if (args[0] && flags.name && args[0] !== flags.name) throw new UsageError(`two names: ${args[0]} and --name ${flags.name}`);
+      const name = args[0] ?? flags.name;
       const { api, env } = await envDatabases(ctx, flags);
       const version = flags.version === undefined ? undefined : Number(flags.version);
-      let d = (await api.request<Db>("POST", `/v1/environments/${env.id}/databases`, { body: { ...(flags.name ? { name: flags.name } : {}),
+      let d = (await api.request<Db>("POST", `/v1/environments/${env.id}/databases`, { body: { ...(name ? { name } : {}),
         ...(flags.engine ? { engine: flags.engine } : {}), ...(version ? { version } : {}), ...(flags.extension.length ? { extensions: flags.extension } : {}) } })).data;
       if (flags.wait) d = await waitReady(ctx, api, d.id, flags.timeoutSec);
       if (d.status === "failed") throw new CliError(`the database failed: ${d.status_reason ?? ""}`, EXIT.error, { code: "database.failed", database: view(d) });
@@ -202,9 +205,9 @@ export async function db(ctx: Ctx, sub: string | undefined, args: string[], flag
       if (!id) throw new UsageError("usage: figala db swap <restore id>");
       const api = await signedIn(ctx);
       const r0 = (await api.request<any>("GET", `/v1/restores/${id}`)).data;
-      await confirm(ctx, { yes: flags.yes, action: "swap the restored cluster in (the current one is deleted; its backup stays restorable within the plan's window)", name: id });
+      await confirm(ctx, { yes: flags.yes, action: "swap the restored cluster in (the current one is deleted, its backup stays restorable within the plan's window; the services that connect to it restart)", name: id });
       const r = (await api.request<any>("POST", `/v1/restores/${id}/swap`)).data;
-      ctx.out.result(r, `Swapping restore ${id} (from ${r0.status}); the address and DATABASE_URL stay the same.`);
+      ctx.out.result(r, `Swapping restore ${id} (from ${r0.status}); the address and DATABASE_URL stay the same, and the services that connect to it restart by themselves. The status is in: figala db restores`);
       return EXIT.ok;
     }
     case "cancel": {

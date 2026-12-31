@@ -58,8 +58,11 @@ export async function logs(ctx: Ctx, flags: LogFlags) {
   return EXIT.ok;
 }
 
+/** A build line as text: the time of day (UTC) in front, when the platform gave one. */
+const buildLine = (l: { t: string; time?: string | null }) => l.time ? `${l.time.slice(11, 19)} ${l.t}` : l.t;
+
 function printLine(ctx: Ctx, l: { time?: string; pod?: string; message?: string; container?: string; t?: string; n?: number }) {
-  ctx.out.result(l, l.t !== undefined ? l.t : `${l.time} ${l.pod} ${l.message}`);
+  ctx.out.result(l, l.t !== undefined ? buildLine({ ...l, t: l.t }) : `${l.time} ${l.pod} ${l.message}`);
 }
 
 async function buildLogs(ctx: Ctx, api: Api, svc: Overview["services"][number], id: string | null, follow: boolean) {
@@ -86,6 +89,6 @@ async function buildLogs(ctx: Ctx, api: Api, svc: Overview["services"][number], 
     else ctx.out.info(`build ${buildId}: ${status}`);
     return status === "failed" ? EXIT.error : EXIT.ok;
   }
-  ctx.out.result({ build_id: buildId, status, lines }, (lines as Array<{ t: string }>).map((l) => l.t).join("\n"));
+  ctx.out.result({ build_id: buildId, status, lines }, (lines as Array<{ t: string; time?: string | null }>).map(buildLine).join("\n"));
   return EXIT.ok;
 }

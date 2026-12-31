@@ -1,7 +1,9 @@
-// `figala init`: what the folder looks like (framework, runtime, commands, Postgres), the project name rules, and the
-// figala.toml text. Reads only manifests, never .env files.
+// `figala init`: what the folder looks like (framework, runtime, commands, Postgres, migration), the project name rules, and
+// the figala.toml text. Reads only manifests, never .env files.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { ProjectSigns } from "@figala/mcp/signs";
+import { folderSigns } from "./signs.ts";
 
 // A program that answers no HTTP requests: a chat bot is a worker, unless the app has a web framework too.
 const BOTS = ["discord.js", "telegraf", "grammy", "node-telegram-bot-api", "@slack/bolt", "discord.py", "py-cord", "python-telegram-bot", "aiogram", "pytelegrambotapi", "slack-bolt"];
@@ -38,14 +40,15 @@ const PYTHON_FRAMEWORKS = [
   { dep: "fastapi", framework: "fastapi", type: "web", port: 8000 },
   { dep: "flask", framework: "flask", type: "web", port: 8000 },
 ] as const;
-const POSTGRES_NODE = ["pg", "postgres", "prisma", "@prisma/client", "drizzle-orm", "typeorm", "sequelize", "knex"];
-const POSTGRES_PYTHON = ["psycopg", "psycopg2", "psycopg2-binary", "asyncpg", "sqlalchemy", "django"];
 const LOCKFILES: Array<[string, string]> = [["pnpm-lock.yaml", "pnpm"], ["yarn.lock", "yarn"], ["bun.lock", "bun"], ["bun.lockb", "bun"], ["package-lock.json", "npm"]];
 
 export interface Detected {
   runtime: "node" | "python" | null; framework: string | null; type: "web" | "static" | "worker"; port: number | null;
   packageManager: string | null; start: string | null; build: string | null; wantsPostgres: boolean; packageName: string | null; dockerfile: boolean;
+  /** The migration, the health route and what shows the database (the rule every way in shares). */
+  signs: ProjectSigns;
 }
+type App = Omit<Detected, "signs" | "wantsPostgres">;
 
 const readJson = (p: string): any => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return null; } };
 
@@ -67,7 +70,12 @@ function exposedPort(dir: string): number | null {
   return port >= 1 && port <= 65535 ? port : null;
 }
 
-export function detectProject(dir: string): Detected {
+export async function detectProject(dir: string): Promise<Detected> {
+  const signs = await folderSigns(dir);
+  return { ...detectType(dir), wantsPostgres: signs.database !== null, signs };
+}
+
+function detectType(dir: string): App {
   const r = detectApp(dir);
   if (!r.dockerfile) return r;
   // A static site in a Dockerfile runs its own server, so it is a web service. A bot stays a worker unless the image exposes a port.
@@ -75,9 +83,9 @@ export function detectProject(dir: string): Detected {
   return { ...r, type: r.type === "worker" && port === null ? "worker" : "web", port: port ?? r.port };
 }
 
-function detectApp(dir: string): Detected {
-  const r: Detected = { runtime: null, framework: null, type: "web", port: null, packageManager: null, start: null, build: null,
-    wantsPostgres: false, packageName: null, dockerfile: existsSync(join(dir, "Dockerfile")) };
+function detectApp(dir: string): App {
+  const r: App = { runtime: null, framework: null, type: "web", port: null, packageManager: null, start: null, build: null,
+    packageName: null, dockerfile: existsSync(join(dir, "Dockerfile")) };
   const pkg = readJson(join(dir, "package.json"));
   if (pkg) {
     const deps = { ...pkg.dependencies, ...pkg.devDependencies } as Record<string, string>;
@@ -93,7 +101,6 @@ function detectApp(dir: string): Detected {
     const target = /^(?:npm|pnpm|yarn|bun)(?: run)? ([\w:-]+)$/.exec(String(pkg.scripts?.start ?? ""))?.[1];
     const script = String((target && pkg.scripts?.[target]) ?? pkg.scripts?.start ?? "");
     if (pkg.scripts?.start && !DEV_SERVER.test(script)) r.start = r.packageManager === "npm" ? "npm start" : `${run} start`;
-    r.wantsPostgres = POSTGRES_NODE.some((n) => n in deps);
     return r;
   }
   const py = pythonDependencies(dir);
@@ -102,7 +109,6 @@ function detectApp(dir: string): Detected {
     const known = PYTHON_FRAMEWORKS.find(({ dep }) => py.has(dep));
     if (known) { r.framework = known.framework; r.type = known.type; r.port = known.port; }
     if (!known && BOTS.some((n) => py.has(n))) r.type = "worker";
-    r.wantsPostgres = POSTGRES_PYTHON.some((n) => py.has(n));
   }
   return r;
 }
@@ -141,6 +147,12 @@ export function renderToml(project: string, f: Detected): string {
   if (f.build && !f.dockerfile) lines.push(`build = ${q(f.build)}`);
   if (f.start && !f.dockerfile && f.type !== "static") lines.push(`start = ${q(f.start)}`);
   if (f.port && f.type !== "static") lines.push(`port = ${f.port}`);
+  if (f.signs.health && f.type === "web") lines.push(`health = ${q(f.signs.health.path)}`);
+  // Without it the app goes live with an empty database. What is not sure stays a comment: the user decides.
+  const m = f.signs.migration;
+  if (m?.sure) lines.push(`predeploy = ${q(m.command)}`);
+  else if (m) lines.push(`# Makes the tables (${m.from}). Turn it on if your image contains this command:`, `# predeploy = ${q(m.command)}`);
+  else if (f.signs.sql_folder && f.wantsPostgres) lines.push(`# ${f.signs.sql_folder} holds SQL migrations. Write the command that runs them, or the app starts without tables:`, '# predeploy = "<command>"');
   if (f.wantsPostgres) lines.push("", `[services.${name}.env]`, 'DATABASE_URL = "${{db.DATABASE_URL}}"', "", "[databases.db]", 'engine = "postgres"');
   return `${lines.join("\n")}\n`;
 }

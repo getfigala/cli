@@ -6,15 +6,18 @@ import { bovitmenyJegyzek, bovitmenyTelepites, WpHiba, wpEllenoriz, wpParancs, t
 import { type ReadFile, agencyHandlers } from "./agency-tools.ts";
 import { Api, apiError } from "./api.ts";
 import { type Connect, connectInfo, dnsFields, withHosts } from "./dns-help.ts";
-import { type Ctx, currentProject, defaultPlan, listProjects, overview, pickEnvironment, pickService, serviceUrl, signedIn, stopped } from "./context.ts";
+import { type Ctx, currentProject, defaultPlan, listProjects, overview, pickEnvironment, pickService, serviceUrl, signedIn, stopped, trouble } from "./context.ts";
 import { fileLink, listBuckets, pickBucket, readFolder, typeOf } from "./commands/buckets.ts";
 import { sinceToIso } from "./commands/logs.ts";
 import { eventGroup, listTransfers, orgId, pickChannel, readNotifications, type Members } from "./commands/manage.ts";
 import { ComposeError, composeToFigala } from "./compose.ts";
 import { suggestProjectName } from "./detect.ts";
 import { firstAnswer } from "./first-answer.ts";
+import { readBilling, readUsage } from "./commands/account.ts";
+import { waitAwake } from "./commands/resume.ts";
 import { CliError, EXIT } from "./output.ts";
 import { redeployService } from "./redeploy.ts";
+import { madeNotes, missingNotes, hintStep, missingSetupOf, predeployValue, savePredeploy, setUpConnected } from "./setup.ts";
 import { claimPart, liveSandbox, sandboxState } from "./sandbox.ts";
 import { findShare, type Share } from "./shares.ts";
 
@@ -87,12 +90,23 @@ async function waitWhile(ctx: Ctx, seconds: number | undefined, get: () => Promi
   return x;
 }
 
+const STARTING = "The app is still starting; the first request can take up to a minute. project_status shows its state, logs what it prints.";
+/** After a resume or a wake: does the address answer already? Short enough for a tool call (the clients give up at 60 s). */
+const started = async (ctx: Ctx, api: Api, projectId: string) => {
+  const w = await waitAwake(ctx, api, projectId, { tries: 12, totalMs: 30_000 }).catch(() => null);
+  return { ...(w ?? {}), ...(w?.answers ? {} : { next_step: STARTING }) };
+};
+
 /** The app listens where it cannot be reached (localhost, another port): waiting longer does not help, the code or the port has to change. */
 const notReachable = (d: A) => d.status === "starting" && d.hint?.code === "start.not_reachable";
+/** The health check gets no good answer from outside: usually the code, but a slow start looks the same. */
+const probeFails = (d: A) => d.status === "starting" && /^start\.(refused|status|timeout|not_http)$/.test(d.hint?.code ?? "");
 const deploymentView = (d: A, detailed: boolean) => ({
-  id: d.id, status: d.status, service_id: d.service_id, build_id: d.build_id, trigger: d.trigger, failure: d.failure ?? null, ...(d.hint ? { hint: d.hint } : {}),
-  created_at: d.created_at, live_at: d.live_at, ...(detailed ? { reason: d.reason, events: d.events, image_digest: d.image_digest } : {}),
-  ...(d.status === "failed" ? { next_step: "Call explain_failure with this deployment_id." } : notReachable(d) ? { next_step: `Do not wait for it. ${d.hint.fix[0]} Then deploy again: the new deployment replaces this one.` } : UNDERWAY.includes(d.status) ? { next_step: "Call deployment_status again with wait_seconds 50." } : {}),
+  id: d.id, status: d.status, service_id: d.service_id, build_id: d.build_id, trigger: d.trigger, failure: d.failure ?? null, ...(d.hint ? { hint: d.hint } : {}), ...(d.security ? { security: d.security } : {}),
+  created_at: d.created_at, live_at: d.live_at, ...(d.stages ? { stages: detailed || !UNDERWAY.includes(d.status) ? d.stages : d.stages.slice(-1) } : {}), ...(d.cold_build && d.status === "building" ? { note: "The first build of a service has no cache yet, so it takes longer; the next ones are faster." } : {}), ...(detailed ? { reason: d.reason, events: d.events, image_digest: d.image_digest } : {}),
+  ...(d.status === "failed" ? { next_step: "Call explain_failure with this deployment_id." } : notReachable(d) ? { next_step: `Do not wait for it. ${d.hint.fix[0]} Then deploy again: the new deployment replaces this one.` }
+    : probeFails(d) ? { next_step: `${d.hint.fix[0]} Then deploy again: the new deployment replaces this one. Only if the app does long work at its start, call deployment_status again with wait_seconds 50.` } : UNDERWAY.includes(d.status) ? { next_step: "Call deployment_status again with wait_seconds 50." }
+    : d.status === "live" && d.hint ? { next_step: d.hint.fix[0] } : {}),
 });
 
 /** What the app says on its address, for a deployment that went live in the last minutes: an agent calls the work done here. */
@@ -153,7 +167,7 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
   };
   return {
     ...agencyHandlers(h, { readFile: o.readFile }),
-    whoami: h(async (ctx) => {
+    whoami: h(async (ctx, a) => {
       const api = await ctx.api();
       if (api.auth.kind === "none") {
         // The folder's app deployed before sign-in: its claim link, or that the user claimed it meanwhile (offline: as stored).
@@ -165,18 +179,23 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
           next_step: c ? c.say : ctx.link ? signInStep("auth.required", true) : "Call login and give the user its link; a folder can also be deployed before sign-in (deploy)." };
       }
       const me = (await api.request<A>("GET", "/v1/me")).data;
-      return { signed_in: true, user: me.user ? { email: me.user.email, name: me.user.name } : null, organization: me.organization,
+      const inc = (a?.include ?? []) as string[];
+      return { ...(inc.includes("usage") ? { usage: await readUsage(api) } : {}), ...(inc.includes("billing") ? { billing: await readBilling(ctx, api) } : {}), signed_in: true, user: me.user ? { email: me.user.email, name: me.user.name } : null, organization: me.organization,
         organizations: (me.organizations ?? []).map((o: A) => ({ id: o.id, slug: o.slug, role: o.role, ...(o.agency ? { agency: true } : {}) })), auth: { type: me.auth?.type, scopes: me.auth?.scopes },
         ...(me.client_organizations?.length ? { client_organizations: me.client_organizations.map((o: A) => ({ id: o.id, slug: o.slug, client: o.client?.name ?? o.name, via_agency: o.via_agency?.slug })) } : {}) };
     }),
     list_projects: h(async (ctx) => ({ projects: await listProjects(await signedIn(ctx)) })),
     project_status: h(async (ctx, a) => {
-      const { project, o } = await target(ctx, a);
-      const stop = stopped(o), all = stop ? { stopped: stop.reason, next_step: stop.say } : {};
+      const { api, project, o } = await target(ctx, a), stop = stopped(o), bad = o.services.find((s) => s.hint), ill = o.services.find((s) => trouble(s)), what = ill && trouble(ill)!;
+      // Live, and its address answers with an error: the state alone would hide it.
+      const all = stop ? { stopped: stop.reason, next_step: stop.say } : bad ? { next_step: `${bad.name}: ${await hintStep(api, bad.id, bad.hint!, "mcp")}` }
+        // Stopped and started again, or a scheduled run that failed: the state alone says live.
+        : what ? { next_step: `${ill!.name}: ${what.what} ${what.next} Call logs with service "${ill!.name}".` } : {};
       if (a.response_format === "detailed") return { project, ...o, ...all };
       return { project: { id: o.id, slug: o.slug, url: o.url, plan: project.plan }, ...all, environments: o.environments.map((e) => e.name),
         services: o.services.map((s) => ({ name: s.name, type: s.type, primary: s.primary, url: s.urls[0] ?? null, live_deployment_id: s.live_deployment_id,
-          last_deployment: s.last_deployment ? { id: s.last_deployment.id, status: s.last_deployment.status, failure_code: s.last_deployment.failure?.code ?? null } : null })) };
+          last_deployment: s.last_deployment ? { id: s.last_deployment.id, status: s.last_deployment.status, failure_code: s.last_deployment.failure?.code ?? null } : null,
+          ...(s.hint ? { hint: s.hint } : {}), ...(s.security ? { security: s.security } : {}), ...(s.last_restart ? { last_restart: s.last_restart } : {}), ...(s.last_run ? { last_run: s.last_run } : {}) })) };
     }),
     create_project: h(async (ctx, a) => {
       const slug = a.slug ?? suggestProjectName(a.name);
@@ -211,12 +230,20 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
     }),
     deploy: h(async (ctx, a) => {
       if ([a.folder !== undefined, !!a.repo, !!a.template, !!a.redeploy].filter(Boolean).length > 1) throw new CliError("give one source: folder, repo, template or redeploy", EXIT.usage, { code: "deploy.one_source" });
+      if (a.predeploy !== undefined && !a.redeploy && !a.repo) throw new CliError("predeploy goes with redeploy or repo", EXIT.usage, { code: "deploy.predeploy_source",
+        next_step: `For a folder write predeploy = ${JSON.stringify(a.predeploy)} under [services.<name>] in its figala.toml, then deploy the folder.` });
+      const setPredeploy = async (api: Api, svc: { id: string }) => {
+        if (a.predeploy === undefined) return {};
+        const predeploy = predeployValue(a.predeploy), warning = await savePredeploy(ctx, api, svc.id, predeploy, { localFile: false });
+        return { predeploy, ...(warning ? { warning } : {}) };
+      };
       if (a.redeploy) {
         // Az élő verzió újra, build nélkül (a változók így érvényesülnek; mappából telepített szolgáltatásnál a távoli MCP-n
         // csak így; a 8. lépés átvétele találta, hogy hiányzott).
         const { api, svc, o } = await svcTarget(ctx, a);
+        const set = await setPredeploy(api, svc);
         const r = await redeployService(api, svc, "mcp");
-        return { deployment_id: r.deployment_id, ...(r.rebuild ? { build_id: r.build_id } : {}), redeploy_of: r.redeploy_of, service: svc.name, url: serviceUrl(svc, o.url),
+        return { deployment_id: r.deployment_id, ...set, ...(r.rebuild ? { build_id: r.build_id } : {}), redeploy_of: r.redeploy_of, service: svc.name, url: serviceUrl(svc, o.url),
           ...(r.from === "last_attempt" ? { note: `Nothing was live yet: ${r.rebuild ? "the last code is built again" : "the last attempt starts again"}.` } : {}), next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
       }
       if (a.template) {
@@ -231,8 +258,9 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
       }
       if (a.repo) {
         const { api, svc, o } = await svcTarget(ctx, a);
+        const set = await setPredeploy(api, svc);
         const b = (await api.request<A>("POST", `/v1/services/${svc.id}/builds`, { body: { source: "git", deploy: true, ...(a.ref ? { ref: a.ref } : {}) } })).data;
-        return { deployment_id: b.deployment_id, build_id: b.id, service: svc.name, url: serviceUrl(svc, o.url), next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
+        return { deployment_id: b.deployment_id, build_id: b.id, ...set, service: svc.name, url: serviceUrl(svc, o.url), next_step: "Call deployment_status with deployment_id and wait_seconds 50." };
       }
       if (!o.deployFolder) {
         throw new CliError("the remote server cannot see local files: deploy a repository or a template", EXIT.usage, { code: "deploy.source_required",
@@ -244,7 +272,7 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
       const { api, svc } = await svcTarget(ctx, a);
       const list = (await api.request<A[]>("GET", `/v1/services/${svc.id}/deployments`)).data ?? [];
       return { service: svc.name, deployments: list.slice(0, a.limit ?? 10).map((d) => ({ id: d.id, status: d.status, trigger: d.trigger, created_at: d.created_at,
-        live_at: d.live_at, failure_code: d.failure?.code ?? null, live: d.id === svc.live_deployment_id })) };
+        live_at: d.live_at, failure_code: d.failure?.code ?? null, live: d.id === svc.live_deployment_id, ...(d.hint ? { hint: d.hint } : {}) })) };
     }),
     deployment_status: h(async (ctx, a) => {
       const api = await anyApi(ctx);
@@ -252,7 +280,9 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
         (x) => UNDERWAY.includes(x.status) && !notReachable(x));
       const claim = d.status === "live" && api.auth.kind === "sandbox" && ctx.sandbox ? await claimPart(ctx, api, ctx.sandbox) : null;
       const answer = d.status === "live" && api.auth.kind !== "sandbox" ? await answerOf(ctx, api, d) : null;
-      return { ...deploymentView(d, a.response_format === "detailed"), ...(answer ? { first_answer: answer, ...(answer.status !== 404 ? { next_step: answer.fix } : {}) } : {}), ...(claim ? { url: ctx.sandbox!.url, ...claim.data, next_step: claim.say } : {}) };
+      // The first page fails and the code has a migration that nothing runs: the exact call says more than the usual causes.
+      const missing = answer && answer.status >= 500 ? await missingSetupOf(api, d.service_id, "mcp") : [];
+      return { ...deploymentView(d, a.response_format === "detailed"), ...(answer ? { first_answer: answer, ...(missing.length || answer.status !== 404 ? { next_step: missing.length ? missing.join(" ") : answer.fix } : {}) } : {}), ...(claim ? { url: ctx.sandbox!.url, ...claim.data, next_step: claim.say } : {}) };
     }),
     logs: h(async (ctx, a) => {
       const limit = a.limit ?? 100;
@@ -293,8 +323,12 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
       const e = pickEnvironment(o, a.environment);
       // A szünetelő ingyenes projekt (7 nap forgalom nélkül) ébresztése a folytatás (D97; a Cursor 40-es eszközkorlátja miatt
       // nincs külön resume eszköz).
-      if (o.status === "paused" && !a.always_awake) return { environment: e.name, resumed: true, ...(await api.request<A>("POST", `/v1/projects/${o.id}/resume`)).data };
-      return { environment: e.name, ...(await api.request<A>("POST", `/v1/environments/${e.id}/wake`, a.always_awake ? { body: { always_awake: true } } : {})).data };
+      if (o.status === "paused" && !a.always_awake) {
+        const r = (await api.request<A>("POST", `/v1/projects/${o.id}/resume`)).data;
+        return { environment: e.name, resumed: true, ...r, ...(r.awake ? await started(ctx, api, o.id) : {}) };
+      }
+      const w = (await api.request<A>("POST", `/v1/environments/${e.id}/wake`, a.always_awake ? { body: { always_awake: true } } : {})).data;
+      return { environment: e.name, ...w, ...(w.changed && e.kind === "production" ? await started(ctx, api, o.id) : w.changed ? { next_step: STARTING } : {}) };
     }),
     set_env: h(async (ctx, a) => {
       const { api, path, name } = await scopePath(ctx, a);
@@ -354,7 +388,10 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
           return { project: project.slug, dry_run: !!a.dry_run, ...r, ...(a.dry_run ? { next_step: "Nothing was changed; call again without dry_run to apply it." } : r.requires === "none" || !r.requires ? {} : { next_step: "Call deploy so that the app starts with the new settings." }) };
         }
         case "pause": { const { api, project } = await proj(); return { project: project.slug, ...(await api.request<A>("POST", `/v1/projects/${project.id}/pause`)).data, next_step: "resume brings it back; without that it is deleted on deletion_date, after two emails." }; }
-        case "resume": { const { api, project } = await proj(); return { project: project.slug, ...(await api.request<A>("POST", `/v1/projects/${project.id}/resume`)).data }; }
+        case "resume": {
+          const { api, project } = await proj(), r = (await api.request<A>("POST", `/v1/projects/${project.id}/resume`)).data;
+          return { project: project.slug, ...r, ...(r.awake ? await started(ctx, api, project.id) : {}) };
+        }
         case "rename": {
           const address = need("address").trim().toLowerCase().replace(/\.figala\.app$/, ""), { api, project } = await proj();
           return { project: project.slug, ...(await api.request<A>("PATCH", `/v1/projects/${project.id}`, { body: { address } })).data };
@@ -496,18 +533,36 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
         for (let i = 0; i < 10 && d.last_checked_at === before && d.status !== "active"; i++) { await ctx.sleep(2000); d = await get(); }
       }
       const c = d.status === "pending_dns" || d.status === "failed" ? await connectInfo(api, `/v1/domains/${d.id}`) : null;
-      return { hostname: d.hostname, status: d.status, reason: d.reason_text, ssl_status: d.ssl_status, ...dnsFields(c, d.records), records: d.status === "active" ? [] : withHosts(d.records, c), warnings: d.warnings,
+      const next = d.status === "active" ? null
+        : d.status === "pending_dns" || d.status === "pending_verification" ? `${dnsForUser(c)} The platform checks on its own every minute; call domain_status again to see it.`
+        : d.reason === "cutover.ready" ? `${d.reason_text} Then call domain_status again.`
+        : d.status === "failed" ? `${d.reason_text ?? "The domain failed."} The user fixes the records, then call domain_status with check true.`
+        : "The certificate is on its way, usually a few minutes: call domain_status again in a minute.";
+      return { hostname: d.hostname, status: d.status, reason: d.reason_text, ...(d.status !== "active" && d.detail ? { dns_answers: d.detail } : {}), ...(next ? { next_step: next } : {}), ssl_status: d.ssl_status, ...dnsFields(c, d.records), records: d.status === "active" ? [] : withHosts(d.records, c), warnings: d.warnings,
         last_checked_at: d.last_checked_at };
     }),
     connect_git: h(async (ctx, a) => {
+      const branch = a.branch ? { branch: a.branch } : {}, predeploy = a.predeploy === undefined ? undefined : predeployValue(a.predeploy);
+      const t = await target(ctx, a);
+      if (!t.o.services.length && !a.service) {
+        const r = (await t.api.request<A>("POST", `/v1/projects/${t.o.id}/repository`, { body: { repository: a.repo, ...branch, ...(predeploy !== undefined ? { predeploy } : {}), ...(a.database !== undefined ? { database: a.database } : {}) } })).data;
+        const d = r.builds?.[0]?.deployment_id ?? r.deployments?.[0]?.deployment_id, set = madeNotes(r), missing = missingNotes(r, "mcp");
+        return { ...r, ...(d ? { deployment_id: d } : {}), url: t.o.url, ...(set.length ? { set_up: set } : {}), ...(missing.length ? { missing } : {}),
+          next_step: [...missing, `The first build runs: ${d ? "call deployment_status with deployment_id and wait_seconds 50" : "call project_status"}. After that a push to ${r.branch} deploys.`].join(" ") };
+      }
       const { api, svc } = await svcTarget(ctx, a);
-      const r = (await api.request<A>("PUT", `/v1/services/${svc.id}/source`, { body: { provider: "github", repo: a.repo, ...(a.branch ? { branch: a.branch } : {}) } })).data;
-      return { service: svc.name, ...r, next_step: "A push to the branch deploys; deploy with repo true builds it now." };
+      const r = (await api.request<A>("PUT", `/v1/services/${svc.id}/source`, { body: { provider: "github", repo: a.repo, ...branch } })).data;
+      const { seen, warning } = await setUpConnected(ctx, api, svc, r, { predeploy, database: a.database });
+      Object.assign(r, seen);
+      const set = madeNotes(r), missing = missingNotes(r, "mcp");
+      return { service: svc.name, ...r, ...(set.length ? { set_up: set } : {}), ...(warning ? { warning } : {}), ...(missing.length ? { missing } : {}), next_step: [...missing, "A push to the branch deploys; deploy with repo true builds it now."].join(" ") };
     }),
     list_previews: h(async (ctx, a) => {
       const { api, o } = await target(ctx, a);
       const envs = (await api.request<A[]>("GET", `/v1/projects/${o.id}/environments`)).data ?? [];
-      return { previews: envs.filter((e) => e.kind === "preview").map((e) => ({ name: e.name, ...e.preview })) };
+      const list = envs.filter((e) => e.kind === "preview").map((e) => ({ name: e.name, ...e.preview }) as A);
+      const broken = list.filter((e) => e.config?.error && !e.config.error.startsWith("plan: "));
+      return { previews: list, ...(broken.length ? { next_step: `Fix figala.toml on the branch of ${broken.map((e) => e.name).join(", ")} and push: production would refuse it after the merge.` } : {}) };
     }),
     set_protection: h(async (ctx, a) => {
       const { api, o } = await target(ctx, a);

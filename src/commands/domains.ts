@@ -14,7 +14,7 @@ import { CliError, EXIT, table, UsageError } from "../output.ts";
 
 export interface DomainFlags { project?: string | undefined; service?: string | undefined; apexMode?: string | undefined; migration: boolean; yes: boolean }
 type Rec = { type: string; name: string; host?: string; value: string; purpose: string; phase: number; note?: string };
-type Domain = { id: string; hostname: string; service_id: string; status: string; reason_text: string | null; records: Rec[]; warnings: string[]; ssl_status: string | null;
+type Domain = { id: string; hostname: string; service_id: string; status: string; reason?: string | null; reason_text: string | null; detail?: string | null; records: Rec[]; warnings: string[]; ssl_status: string | null;
   last_checked_at: string | null; dns_zone?: string | null };
 
 // `host` is the name relative to the zone, the way DNS panels ask for it; older API versions do not send it.
@@ -39,6 +39,8 @@ function nextFor(d: Domain, c: Connect | null = null) {
   if (d.status === "active") return null;
   if (d.status === "pending_dns" || d.status === "pending_verification") return `${dnsStep(c)} Then run \`figala domains verify ${d.hostname}\`; the platform also checks on its own.`;
   if (d.status === "failed") return `${d.reason_text ?? "The domain failed."} Fix the records, then \`figala domains verify ${d.hostname}\`.`;
+  // Moving a live domain: the certificate is ready before the switch, and the reason says which record to change now.
+  if (d.reason === "cutover.ready") return `${d.reason_text} Then check with \`figala domains status ${d.hostname}\`.`;
   return `The certificate is on its way; check with \`figala domains status ${d.hostname}\`.`;
 }
 
@@ -81,7 +83,7 @@ export async function domains(ctx: Ctx, sub: string | undefined, args: string[],
       d.records = withHosts(d.records, c);
       const next = nextFor(d, c);
       ctx.out.result({ ...d, ...dnsFields(c, d.records), ...(next ? { next_step: next } : {}) },
-        `${d.hostname}: ${d.status}${d.reason_text ? ` (${d.reason_text})` : ""}${d.status !== "active" && d.records.length ? `\n${recordsText(d.records)}${noteLines(c, d.records)}` : ""}${next ? `\n${next}` : ""}`);
+        `${d.hostname}: ${d.status}${d.reason_text ? ` (${d.reason_text})` : ""}${d.status !== "active" && d.detail ? `\nwhat DNS answers now: ${d.detail}` : ""}${d.status !== "active" && d.records.length ? `\n${recordsText(d.records)}${noteLines(c, d.records)}` : ""}${next ? `\n${next}` : ""}`);
       return EXIT.ok;
     }
     case "mode": {

@@ -56,6 +56,7 @@ export async function transferCmd(ctx: Ctx, args: string[], flags: P & { note?: 
     ctx.out.result({ canceled: second }, "The offer is withdrawn.");
     return EXIT.ok;
   }
+  if (second) throw new UsageError(`one receiver, not "${first}" and "${second}"; for the project write --project. ${TRANSFER}`);
   const { api, project } = await currentProject(ctx, await signedIn(ctx), flags.project);
   await confirm(ctx, { yes: flags.yes, action: `offer the project ${project.slug} to ${first} (they get an email; after they accept, it is theirs and they pay for it)`, name: project.slug });
   const r = (await api.request<Transfer & { notified?: unknown }>("POST", `/v1/projects/${project.id}/transfer`, { body: { to: first, ...(flags.note ? { note: flags.note } : {}) } })).data;

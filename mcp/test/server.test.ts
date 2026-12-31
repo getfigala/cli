@@ -77,6 +77,11 @@ describe("the server", () => {
       const e = await c.callTool({ name: "logs", arguments: {} });
       expect(e.isError).toBe(true);
       expect(JSON.parse(text(e)).error).toMatchObject({ message: "no service web in project shop", code: "service.not_found", next_step: "Services: api." });
+      // An unknown parameter is an error with the right names; a tool without parameters accepts a client's dummy one.
+      expect((tools.find((t) => t.name === "logs")!.inputSchema as { additionalProperties?: boolean }).additionalProperties).toBe(false);
+      const typo = await c.callTool({ name: "logs", arguments: { service_name: "web" } });
+      expect(typo.isError).toBe(true);
+      expect(text(typo)).toMatch(/unknown parameter "service_name"; logs takes: .*service/);
       const bad = await c.callTool({ name: "logs", arguments: { limit: 9999 } });
       expect(bad.isError).toBe(true);
       expect(text(bad)).toMatch(/limit/);

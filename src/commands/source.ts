@@ -2,7 +2,9 @@
 //
 //   figala git connect <owner/repo> [--branch b]   connects it and builds it now; after that a push to the branch deploys. The
 //                                                  repository must be in the organization's Figala Deploy installation (otherwise
-//                                                  the error gives the install link); without a project it creates one
+//                                                  the error gives the install link); without a project it creates one. A new
+//                                                  service gets the database and the migration its code asks for; --predeploy,
+//                                                  --database and --no-database say otherwise
 //   figala templates [list]
 //   figala templates deploy <id> [--repo <name>] [--owner o] [--public] [--service-name web]
 //     (a közvetlen sablon repó nélkül települ; a repós sablonnak --repo kell)
@@ -15,6 +17,7 @@ import { type Ctx, defaultPlan, locateProject, overview, pickService, type Proje
 import { writeLink } from "../config.ts";
 import { projectNameProblems, suggestProjectName } from "../detect.ts";
 import { CliError, EXIT, table, UsageError } from "../output.ts";
+import { madeNotes, missingNotes, predeployValue, setUpConnected, type SeenSetup } from "../setup.ts";
 
 /** Has the folder nothing of the user's? Only then is it linked: a link in a code folder would send its next deploy into the template's project. */
 function emptyFolder(root: string): boolean {
@@ -69,11 +72,15 @@ function cloneOf(root: string, repo: string): boolean {
 /**
  * Connects a repository and builds it. A project without a service (or no project at all) gets one from the repository in
  * the same step; a service that is there gets the repository as its source. Until 0.4.3 the command stopped at "no project",
- * and after connecting nothing ran until the next push.
+ * and after connecting nothing ran until the next push. A new service also gets the database and the migration its code asks
+ * for; one that is there keeps its settings, and the output says what is missing (until 0.4.4 nothing did, and the first page
+ * of such an app answered 500). A service that never ran counts as new (setUpConnected).
  */
-export async function gitConnect(ctx: Ctx, repo: string | undefined, flags: { project?: string | undefined; service?: string | undefined; branch?: string | undefined; noDeploy?: boolean | undefined }) {
-  if (!repo || !/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/.test(repo)) throw new UsageError("usage: figala git connect <owner/repo> [--branch <branch>] [--no-deploy]");
+export async function gitConnect(ctx: Ctx, repo: string | undefined, flags: { project?: string | undefined; service?: string | undefined; branch?: string | undefined; noDeploy?: boolean | undefined;
+  predeploy?: string | undefined; database?: boolean | undefined }) {
+  if (!repo || !/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/.test(repo)) throw new UsageError("usage: figala git connect <owner/repo> [--branch <branch>] [--predeploy \"<command>\"] [--database | --no-database] [--no-deploy]");
   const name = repo.slice(repo.indexOf("/") + 1), branch = flags.branch ? { branch: flags.branch } : {};
+  const predeploy = flags.predeploy === undefined ? undefined : predeployValue(flags.predeploy);
   const { project, api, created, linked } = await ensureProject(ctx, flags.project, { name, base: name, createNamed: false, link: () => emptyFolder(ctx.root) || cloneOf(ctx.root, repo),
     // Without access to the repository a new project would stay empty: the link comes first.
     check: async (a) => {
@@ -83,27 +90,38 @@ export async function gitConnect(ctx: Ctx, repo: string | undefined, flags: { pr
         github_connect_url: list.github_connect_url, next_step: "Open github_connect_url and pick the repository, then run the same command again." });
     } });
   const at = linked ? "" : ` --project ${project.slug}`, made = created ? { created_project: { id: project.id, slug: project.slug } } : {};
+  /** What was set up from the code, then what is missing with the command that fixes it, then how to go on. */
+  const say = (r: SeenSetup, first: string, next: string) => {
+    const done = madeNotes(r), missing = missingNotes(r, "cli").map((n) => (at ? n.replace(/figala (redeploy|db create)/g, `figala $1${at}`) : n));
+    return { extra: { ...(done.length ? { set_up: done } : {}), ...(missing.length ? { missing } : {}), next_step: [...missing, next].join(" ") }, text: [first, ...done, ...missing].join("\n") };
+  };
   const o = created ? null : await overview(api, project.id);
   if (!o?.services.length) {
     if (flags.service) throw new CliError(`no service ${flags.service} in project ${project.slug}`, EXIT.usage, { code: "service.not_found", next_step: "Leave out --service: the repository's service is created with it." });
     if (flags.noDeploy) throw new CliError(`project ${project.slug} has no service to connect`, EXIT.usage, { code: "service.not_found", ...made, next_step: `Leave out --no-deploy: \`figala git connect ${repo}${at}\` creates the service from the repository and builds it.` });
-    const r = await api.request<any>("POST", `/v1/projects/${project.id}/repository`, { body: { repository: repo, ...branch } }).then((x) => x.data, (e) => { throw created ? namesProject(e, made, `Then run \`figala git connect ${repo}${at}\` again.`) : e; });
-    ctx.out.result({ ...r, ...made, next_step: `The first build runs: \`figala status${at}\` shows when it is live. After that a push to ${r.branch} deploys.` },
-      `${project.slug} is connected to ${r.repository} (${r.branch}); the first build runs. Follow it: figala status${at}`);
+    const r = await api.request<any>("POST", `/v1/projects/${project.id}/repository`, { body: { repository: repo, ...branch, ...(predeploy !== undefined ? { predeploy } : {}), ...(flags.database !== undefined ? { database: flags.database } : {}) } })
+      .then((x) => x.data, (e) => { throw created ? namesProject(e, made, `Then run \`figala git connect ${repo}${at}\` again.`) : e; });
+    const x = say(r, `${project.slug} is connected to ${r.repository} (${r.branch}); the first build runs. Follow it: figala status${at}`, `The first build runs: \`figala status${at}\` shows when it is live. After that a push to ${r.branch} deploys.`);
+    ctx.out.result({ ...r, ...made, ...x.extra }, x.text);
     return EXIT.ok;
   }
   const svc = pickService(o, flags.service, ctx.link?.service_id);
   const r = (await api.request<any>("PUT", `/v1/services/${svc.id}/source`, { body: { provider: "github", repo, ...branch } })).data;
+  // Before the build: the deployment that comes from it carries the command and the address of the database.
+  const { seen, warning } = await setUpConnected(ctx, api, svc, r, { predeploy, database: flags.database });
+  Object.assign(r, seen);
+  if (warning) ctx.out.warn(warning);
   const done = { service: { id: svc.id, name: svc.name }, ...r };
   if (flags.noDeploy) {
-    ctx.out.result({ ...done, next_step: `Push to ${r.branch} to deploy; follow it with \`figala status${at}\`.` }, `${svc.name} is connected to ${r.repo} (${r.branch}): a push deploys.`);
+    const x = say(r, `${svc.name} is connected to ${r.repo} (${r.branch}): a push deploys.`, `Push to ${r.branch} to deploy; follow it with \`figala status${at}\`.`);
+    ctx.out.result({ ...done, ...x.extra }, x.text);
     return EXIT.ok;
   }
   const b = await api.request<any>("POST", `/v1/services/${svc.id}/builds`, { body: { source: "git", deploy: true } }).then((x) => x.data, (e) => {
     const message = `${svc.name} is connected to ${r.repo}, but the build did not start: ${e.message}`;
     throw e instanceof CliError ? new CliError(message, e.exit, { ...e.data, message, connected: done }) : e; });
-  ctx.out.result({ ...done, build_id: b.id, ...(b.deployment_id ? { deployment_id: b.deployment_id } : {}), next_step: `The build runs: \`figala status${at}\` shows when it is live. After that a push to ${r.branch} deploys.` },
-    `${svc.name} is connected to ${r.repo} (${r.branch}); building it now. Follow it: figala status${at}`);
+  const x = say(r, `${svc.name} is connected to ${r.repo} (${r.branch}); building it now. Follow it: figala status${at}`, `The build runs: \`figala status${at}\` shows when it is live. After that a push to ${r.branch} deploys.`);
+  ctx.out.result({ ...done, build_id: b.id, ...(b.deployment_id ? { deployment_id: b.deployment_id } : {}), ...x.extra }, x.text);
   return EXIT.ok;
 }
 

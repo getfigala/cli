@@ -316,6 +316,14 @@ describe("db", () => {
     expect(r.out).toMatchObject({ status: "ready", reference: "${{db.DATABASE_URL}}" });
   });
 
+  it("create <name> names the database (12-31: the name was dropped, and it came to life as db)", async () => {
+    status = "creating";
+    const api = project(routes([]));
+    expect((await run(["db", "create", "analytics"], api)).code).toBe(0);
+    expect(api.of("POST", "/v1/environments/env_9/databases")[0]!.body).toMatchObject({ name: "analytics" });
+    expect((await run(["db", "create", "analytics", "--name", "other"], api)).code).toBe(2);
+  });
+
   it("create --version 17 is the database version, not the CLI's version (27th probe, 11-12)", async () => {
     status = "creating";
     const api = project(routes([]));
@@ -435,6 +443,48 @@ describe("git, templates, previews, export, mail", () => {
     expect(b.out.error).toMatchObject({ checkout_url: "https://figala.dev/x", connected: { repo: "acme/shop" }, message: expect.stringContaining("is connected to acme/shop, but the build did not start") });
   });
 
+  const SIGNS = { database: { from: "pg in package.json" }, migration: { command: "node m.js", from: "the db:migrate script in package.json", sure: true }, migrates_at_start: null, sql_folder: null, health: null };
+  it("git connect: what the code asks for and a running service does not have is said, with the command; --predeploy sets it before the build", async () => {
+    const seen = { detected: SIGNS, config_file: false, database_url: true, predeploy: null };
+    const ok = { "PUT /v1/services/svc_9/source": () => json({ data: { provider: "github", repo: "acme/shop", branch: "main", private: true, ...seen } }), "POST /v1/services/svc_9/builds": () => json({ data: { id: "bld_1", deployment_id: "dep_9" } }, 202),
+      "PATCH /v1/services/svc_9": () => json({ data: {}, requires: "redeploy" }), "GET /v1/services/svc_9/detect": () => json({ data: seen }) };
+    const api = project(ok), r = await run(["git", "connect", "acme/shop"], api);
+    expect(r.out.missing).toEqual(['The tables are made by `node m.js` (the db:migrate script in package.json), and nothing runs it here: `figala redeploy --predeploy "node m.js"`.']);
+    expect(r.out.next_step).toMatch(/figala redeploy --predeploy "node m\.js"`\. The build runs/);
+    expect(api.of("PATCH", "/v1/services/svc_9")).toHaveLength(0);
+    const set = project(ok), s = await run(["git", "connect", "acme/shop", "--predeploy", "npm run m"], set);
+    expect(set.of("PATCH", "/v1/services/svc_9")[0]!.body).toEqual({ predeploy_cmd: "npm run m" });
+    expect(set.calls.findIndex((c) => c.method === "PATCH")).toBeLessThan(set.calls.findIndex((c) => c.path.endsWith("/builds")));
+    expect(s.out).toMatchObject({ predeploy: "npm run m", set_up: ["Before each new version goes live, `npm run m` runs."] }); expect(s.out).not.toHaveProperty("missing");
+  });
+  it("git connect: a service that never ran gets the database and the migration of its code, as the agents' add_service, connect_git way does", async () => {
+    const ures = { "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "x", environments: [{ id: "env_9", name: "prod", kind: "production" }], services: [{ id: "svc_9", name: "web", type: "web", primary: true, urls: [], environment_id: "env_9", live_deployment_id: null, last_deployment: null }] } }),
+      "PUT /v1/services/svc_9/source": () => json({ data: { provider: "github", repo: "acme/shop", branch: "main", detected: SIGNS, config_file: false, database_url: false, predeploy: null } }), "POST /v1/services/svc_9/builds": () => json({ data: { id: "bld_1", deployment_id: "dep_9" } }, 202),
+      "POST /v1/environments/env_9/databases": () => json({ data: { id: "db_1", name: "db" } }, 201), "PATCH /v1/services/svc_9": () => json({ data: {}, requires: "redeploy" }) };
+    const api = project(ures), r = await run(["git", "connect", "acme/shop"], api);
+    expect(r.out).toMatchObject({ database_id: "db_1", predeploy: "node m.js", set_up: ["A Postgres database is created for it (pg in package.json); its address is in DATABASE_URL.", "Before each new version goes live, `node m.js` runs (the db:migrate script in package.json)."] });
+    expect(r.out).not.toHaveProperty("missing");
+    // No room for it: connected without it, and no migration that could only fail.
+    const tele = project({ ...ures, "POST /v1/environments/env_9/databases": () => json({ error: { code: "database.quota", message: "No room." } }, 422) }), t = await run(["git", "connect", "acme/shop"], tele);
+    expect([t.code, tele.of("PATCH", "/v1/services/svc_9").length, t.out.missing[0]]).toEqual([0, 0, "The database could not be created: No room."]);
+    const nem = project(ures); await run(["git", "connect", "acme/shop", "--no-database", "--predeploy", "none"], nem);
+    expect([nem.of("POST", "/v1/environments/env_9/databases").length, nem.of("PATCH", "/v1/services/svc_9")[0]!.body]).toEqual([0, { predeploy_cmd: null }]);
+  });
+  it("redeploy --predeploy: saves the command, then deploys; a figala.toml in the folder keeps its own value, and that is said", async () => {
+    const ok = { "PATCH /v1/services/svc_9": () => json({ data: {}, requires: "redeploy" }), "GET /v1/deployments/dep_2": () => json({ data: { id: "dep_2", status: "live", build_id: "bld_2" } }), "POST /v1/services/svc_9/deployments": () => json({ data: { id: "dep_3" } }, 202) };
+    const api = project(ok), r = await run(["redeploy", "--predeploy", "node m.js", "--no-wait"], api);
+    expect(r.code, r.stdout + r.stderr).toBe(0);
+    expect(api.of("PATCH", "/v1/services/svc_9")[0]!.body).toEqual({ predeploy_cmd: "node m.js" });
+    expect(api.calls.findIndex((c) => c.method === "PATCH")).toBeLessThan(api.calls.findIndex((c) => c.method === "POST"));
+    expect(r.out).toMatchObject({ deployment_id: "dep_3", predeploy: "node m.js" });
+    expect(r.stderr).toContain('write predeploy = "node m.js" into the service there too');
+    rmSync(join(f.dir, "figala.toml"));
+    const csak = project(ok), n = await run(["redeploy", "--project", "my-app", "--predeploy", "none", "--no-wait"], csak);
+    expect(csak.of("PATCH", "/v1/services/svc_9")[0]!.body).toEqual({ predeploy_cmd: null }); expect(n.stderr).not.toContain("figala.toml");
+    const nem = await run(["redeploy", "--project", "my-app", "--predeploy", "x", "--no-wait"], project({ ...ok, "POST /v1/services/svc_9/deployments": () => json({ error: { code: "payment_required", message: "The invoice is open" } }, 402) }));
+    expect(nem.out.error).toMatchObject({ predeploy: "x", message: "The invoice is open (the pre-deploy command is saved)" });
+  });
+
   // 2026-12-29: a new user's first command stopped with "no project for this folder", or "no service yet".
   const REPOS = (repok: string[]) => ({ "GET /v1/orgs/org_1/repositories": () => json({ data: { repositories: repok.map((full_name) => ({ full_name })), installations: [{ account: "acme", reachable: true }], github_connect_url: "https://figala.dev/api/github/setup?org=org_1" } }) });
   const BE = { "POST /v1/projects/prj_n/repository": () => json({ data: { repository: "acme/shop", branch: "main", builds: [{ build_id: "bld_1", service_id: "svc_1", deployment_id: "dep_1" }] } }, 202) };
@@ -465,6 +515,15 @@ describe("git, templates, previews, export, mail", () => {
     expect(r.code, r.stdout + r.stderr).toBe(0);
     const kert = api.of("POST", "/v1/projects").map((c) => c.body as { name: string; slug: string });
     expect(kert.map((k) => k.slug)).toEqual(["netflix-clone", expect.stringMatching(/^app-[a-z0-9]{4}$/)]); expect(kert[1]!.name).toBe(kert[1]!.slug);
+  });
+  it("git connect in a new project: the choices go along, and what was set up and what is missing is said for the right project", async () => {
+    rmSync(join(f.dir, "figala.toml")); writeFileSync(join(f.dir, "index.js"), "");
+    const be = (extra: Record<string, unknown>) => ({ "POST /v1/projects/prj_n/repository": () => json({ data: { repository: "acme/shop", branch: "main", builds: [], config: null, detected: SIGNS, ...extra } }, 202) });
+    const api = none({ ...REPOS(["acme/shop"]), ...be({ database_id: "db_1", database_url: true, predeploy: "node m.js" }) }), r = await run(["git", "connect", "acme/shop", "--database", "--predeploy", "node m.js"], api);
+    expect(api.of("POST", "/v1/projects/prj_n/repository")[0]!.body).toEqual({ repository: "acme/shop", predeploy: "node m.js", database: true });
+    expect(r.out.set_up).toHaveLength(2); expect(r.out).not.toHaveProperty("missing");
+    const b = await run(["git", "connect", "acme/shop", "--no-database"], none({ ...REPOS(["acme/shop"]), ...be({ database_id: null, database_url: false, predeploy: null }) }));
+    expect(b.out.missing).toEqual([expect.stringContaining("`figala db create --project shop`, then `figala redeploy --project shop`"), expect.stringContaining('`figala redeploy --project shop --predeploy "node m.js"`')]);
   });
   it("git connect in a project without a service: the repository brings it; an unknown --project is an error, not a new project", async () => {
     const ures = { "GET /v1/projects/prj_9": () => json({ data: { id: "prj_9", slug: "my-app", url: "x", environments: [], services: [] } }), "POST /v1/projects/prj_9/repository": () => json({ data: { repository: "acme/shop", branch: "main", builds: [] } }, 202) };
@@ -565,6 +624,18 @@ describe("git, templates, previews, export, mail", () => {
     const p = await run(["previews", "protect", "password", "--stdin"], api, "hunter2-long\n");
     expect(api.calls.at(-1)!.body).toEqual({ protection: "password", password: "hunter2-long" });
     expect(p.stdout).not.toContain("hunter2");
+  });
+
+  it("previews: a pull request whose figala.toml production would refuse is named with the reason and the next step (F-30)", async () => {
+    const api = project({ "GET /v1/projects/prj_9/environments": () => json({ data: [{ id: "env_9", name: "prod", kind: "production" },
+      { id: "env_12", name: "pr-12", kind: "preview", preview: { pr_number: 12, status: "building", from_fork: false, title: "DB", sleeping: false, protection: "none", config: { error: "databases.b: one database per environment", left_out: [], changes_on_merge: [] } } },
+      { id: "env_13", name: "pr-13", kind: "preview", preview: { pr_number: 13, status: "awake", from_fork: false, title: "Files", sleeping: false, protection: "none", config: { error: null, left_out: ["files: file storage"], changes_on_merge: ["files: new bucket"] } } }] }) });
+    const r = await run(["previews"], api);
+    expect(r.code).toBe(0);
+    expect(r.out.next_step).toContain("Fix figala.toml on the branch of pr-12 and push");
+    const t = (await runText(["previews"], api)).stdout;
+    expect(t).toContain("pr-12: not built. databases.b: one database per environment");
+    expect(t).toContain("pr-13: not in the preview: files: file storage");
   });
 
   it("protection: on and off on production by default, another environment with --env; status lists every environment (D92)", async () => {

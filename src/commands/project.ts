@@ -3,10 +3,12 @@ import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { COMPOSE_FILES, COMPOSE_MAX, ComposeError, type ComposeResult, composeToFigala } from "../compose.ts";
 import { readConfig, writeConfig, writeLink } from "../config.ts";
-import { type Ctx, confirm, currentProject, listProjects, locateProject, needLogin, overview, signedIn, stopped } from "../context.ts";
+import { type Ctx, confirm, currentProject, listProjects, locateProject, needLogin, type Overview, overview, signedIn, stopped, trouble } from "../context.ts";
 import { detectProject, projectNameProblems, renderToml, suggestProjectName } from "../detect.ts";
+import { signNotes } from "@figala/mcp/signs";
 import { openBrowser } from "../login.ts";
 import { CliError, EXIT, UsageError } from "../output.ts";
+import { hintStep } from "../setup.ts";
 import { claimedError, linkClaimed } from "../sandbox.ts";
 import { claimStatus } from "./claim.ts";
 
@@ -40,7 +42,7 @@ export async function init(ctx: Ctx, flags: { name?: string | undefined; from?: 
   if (existsSync(file) && !flags.force) {
     throw new CliError("figala.toml already exists", EXIT.usage, { code: "init.exists", path: file, next_step: "Edit it, or pass --force to write it again." });
   }
-  const d = detectProject(ctx.root);
+  const d = await detectProject(ctx.root), m = d.signs.migration;
   const names = [d.packageName, basename(ctx.root)].filter((n): n is string => Boolean(n));
   const name = flags.name ?? names.map(suggestProjectName).find(Boolean);
   if (!name) throw new UsageError(`cannot derive a project name from ${ctx.root}: ${names.map((n) => `"${n}" ${projectNameProblems(n).join(", ") || "is not usable"}`).join("; ")}. Pass --name <name>.`);
@@ -49,7 +51,9 @@ export async function init(ctx: Ctx, flags: { name?: string | undefined; from?: 
   const c = fromCompose(ctx, flags.from, name);
   if (c) {
     writeFileSync(file, c.compose.toml);
-    const { services, set_after, notes, web } = c.compose;
+    const { services, set_after, web } = c.compose;
+    // The Compose file says nothing about a migration that somebody ran by hand; the code does.
+    const notes = [...c.compose.notes, ...(web && !/^predeploy = /m.test(c.compose.toml) ? signNotes(d.signs, { database_url: true, predeploy: null, config_file: true }, "cli").map((message) => ({ level: "warning" as const, service: web, message })) : [])];
     const later = Object.entries(set_after).flatMap(([s, keys]) => keys.map((k) => `figala env set ${k} --service ${s} --stdin`));
     ctx.out.result({ path: file, project: name, source: c.file, web, services, set_after, notes,
       next_step: `Read the notes and check figala.toml, then \`figala deploy\`.${later.length ? " After it, set the variables in set_after, then `figala redeploy`." : ""}` },
@@ -58,8 +62,9 @@ export async function init(ctx: Ctx, flags: { name?: string | undefined; from?: 
     return EXIT.ok;
   }
   writeFileSync(file, renderToml(name, d));
-  ctx.out.result({ path: file, project: name, detected: d, next_step: "Check figala.toml, then `figala deploy`." },
-    `Wrote ${file} (${d.framework ?? d.runtime ?? "unknown"}${d.wantsPostgres ? ", Postgres" : ""}). Next: figala deploy`);
+  const notes = signNotes(d.signs, { database_url: d.wantsPostgres, predeploy: m?.sure ? m.command : null, config_file: true }, "cli");
+  ctx.out.result({ path: file, project: name, detected: d, ...(notes.length ? { notes } : {}), next_step: `Check figala.toml${notes.length ? " and read the notes" : ""}, then \`figala deploy\`.` },
+    [`Wrote ${file} (${[d.framework ?? d.runtime ?? "unknown", ...(d.wantsPostgres ? ["Postgres"] : []), ...(m?.sure ? [`migration: ${m.command}`] : [])].join(", ")}).`, ...notes.map((n) => `! ${n}`), "Next: figala deploy"].join("\n"));
   return EXIT.ok;
 }
 
@@ -123,7 +128,7 @@ export async function projects(ctx: Ctx, args: string[] = [], flags: { yes: bool
   }
   if (args[0]) throw new UsageError("usage: figala projects [delete <project> | deleted | restore <project> | erase <project>]");
   const all = await listProjects(api);
-  ctx.out.result({ projects: all }, all.length ? all.map((p) => `${p.slug.padEnd(26)} ${p.plan.padEnd(9)} ${p.status.padEnd(10)} ${p.url}`).join("\n") : "No projects yet.");
+  ctx.out.result({ projects: all }, all.length ? all.map((p) => `${p.slug.padEnd(26)} ${p.plan.padEnd(9)} ${p.status.padEnd(10)} ${p.url}${p.hint ? `\n    ${p.hint.service}: ${p.hint.message}` : ""}`).join("\n") : "No projects yet.");
   return EXIT.ok;
 }
 
@@ -149,14 +154,18 @@ export async function status(ctx: Ctx, flags: { project?: string | undefined }) 
   const { project, api } = await currentProject(ctx, api0, flags.project);
   const o = await overview(api, project.id);
   const services = o.services.map(svcView), stop = stopped(o);
-  const lines = [`${o.slug}  ${project.plan}  ${o.url}`, ...(stop ? [stop.say] : []), ...services.map((s) =>
-    `  ${s.name.padEnd(16)} ${String(s.last_deployment?.status ?? "never deployed").padEnd(12)} ${s.urls[0] ?? ""}${s.last_deployment?.failure ? `\n    ${s.last_deployment.failure.code}: ${s.last_deployment.failure.message ?? ""}` : ""}`)];
-  ctx.out.result({ project: { id: o.id, slug: o.slug, plan: project.plan, status: o.status ?? project.status, url: o.url }, ...(stop ? { stopped: stop.reason, next_step: stop.say } : {}), services, environments: o.environments }, lines.join("\n"));
+  // Live, and its address answers with an error: the state alone would hide it.
+  const bad = o.services.find((s) => s.hint), step = bad ? await hintStep(api, bad.id, bad.hint!, "cli") : null;
+  const lines = [`${o.slug}  ${project.plan}  ${o.url}`, ...(stop ? [stop.say] : []), ...o.services.map((s) =>
+    `  ${s.name.padEnd(16)} ${String(s.last_deployment?.status ?? "never deployed").padEnd(12)} ${s.urls[0] ?? ""}${s.last_deployment?.failure ? `\n    ${s.last_deployment.failure.code}: ${s.last_deployment.failure.message ?? ""}` : ""}${s.hint ? `\n    ${s.hint.message}${s.id === bad?.id ? `\n    ${step}` : ""}` : ""}${baj(s)}${s.security ? `\n    ${s.security.message} ${s.security.url}` : ""}`)];
+  ctx.out.result({ project: { id: o.id, slug: o.slug, plan: project.plan, status: o.status ?? project.status, url: o.url }, ...(stop ? { stopped: stop.reason, next_step: stop.say } : step ? { next_step: `${bad!.name}: ${step}` } : {}), services, environments: o.environments }, lines.join("\n"));
   return EXIT.ok;
 }
 
-const svcView = (s: Awaited<ReturnType<typeof overview>>["services"][number]) => ({
+const baj = (s: Overview["services"][number]) => { const b = trouble(s); return b ? `\n    ${b.what}\n    ${b.next}` : ""; };
+const svcView = (s: Overview["services"][number]) => ({
   id: s.id, name: s.name, type: s.type, primary: s.primary, urls: s.urls, live_deployment_id: s.live_deployment_id, last_deployment: s.last_deployment,
+  ...(s.hint ? { hint: s.hint } : {}), ...(s.security ? { security: s.security } : {}), ...(s.last_restart ? { last_restart: s.last_restart } : {}), ...(s.last_run ? { last_run: s.last_run } : {}),
 });
 
 /** `figala open [--print]`: the app's address in the browser (for agents and with --print only printed). */

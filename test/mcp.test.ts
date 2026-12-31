@@ -85,6 +85,52 @@ describe("local MCP", () => {
     expect((await call(c, "project_status", { project: "my-app" })).body.stopped).toBeUndefined();
   });
 
+  it("live, and its address answers with an error: project_status and list_projects say it, with the call that fixes it", async () => {
+    const hint = { code: "live.address", url: "https://my-app.figala.app/", status: 500, message: "The app is live, and https://my-app.figala.app/ answers 500. The app starts and fails on the first page.", fix: ["Read the runtime log.", "Second."] };
+    const security = { secrets: 1, critical_vulnerabilities: 0, files: ["src/config.ts"], more_files: 0, message: "The build scan found 1 possible secret in the code.", url: "https://figala.dev/dashboard/dev/my-app/web/biztonsag" };
+    const hibas = { ...overview, services: [{ ...overview.services[0], hint, security }] };
+    let detected: unknown = { database: { from: "package.json" }, migration: { command: "npm run db:migrate", from: "package.json", sure: true }, migrates_at_start: null, sql_folder: null, health: null };
+    const api = fakeApi(routes({ "GET /v1/projects/prj_9": () => json({ data: hibas }), "GET /v1/projects": () => json({ data: [{ ...proj, hint: { ...hint, service: "web" } }], next_cursor: null }),
+      "GET /v1/services/svc_9/detect": () => json({ data: { detected, config_file: false, database_url: true, predeploy: null } }) }));
+    const { c, ready } = connect(api, TOKEN);
+    await ready;
+    for (const response_format of ["concise", "detailed"]) {
+      const b = (await call(c, "project_status", { project: "my-app", response_format })).body;
+      expect(b.next_step).toMatch(/^web: .*npm run db:migrate/);
+      expect(b.next_step).not.toMatch(/figala redeploy/);
+    }
+    expect((await call(c, "project_status", { project: "my-app" })).body.services[0]).toMatchObject({ hint: { status: 500 }, security: { secrets: 1, files: ["src/config.ts"] } });
+    expect((await call(c, "list_projects")).body.projects[0].hint).toMatchObject({ service: "web", status: 500 });
+    // Nothing to find in the code (a folder, an image): the platform's own advice.
+    detected = null;
+    expect((await call(c, "project_status", { project: "my-app" })).body.next_step).toBe("web: Read the runtime log.");
+  });
+
+  it("a process that stopped and a scheduled run that failed: project_status says it with the next step, although the state is live", async () => {
+    const last_restart = { at: "2026-12-31T13:24:12.000Z", reason: "out_of_memory", exit_code: 137, memory_limit_mb: 256, count_24h: 1, message: "The process stopped and was started again: it had used all of its memory (256 MB).", fix: "Give the service more memory." };
+    const last_run = { status: "failed", started_at: "2026-12-31T03:00:00.000Z", finished_at: "2026-12-31T03:00:05.000Z", exit_code: 3, message: "The last scheduled run failed: exit code 3." };
+    const look = async (services: unknown[]) => {
+      const { c, ready } = connect(fakeApi(routes({ "GET /v1/projects/prj_9": () => json({ data: { ...overview, services } }) })), TOKEN);
+      await ready;
+      return (await call(c, "project_status", { project: "my-app" })).body;
+    };
+    const web = overview.services[0]!;
+    const a = await look([{ ...web, last_restart }, { ...web, id: "svc_10", name: "nightly", type: "cron", urls: [], last_run }]);
+    expect(a.services[0]).toMatchObject({ last_restart: { reason: "out_of_memory" } });
+    expect(a.services[1]).toMatchObject({ last_run: { status: "failed", exit_code: 3 } });
+    expect(a.next_step).toMatch(/^web: The process stopped and was started again.*Give the service more memory\. Call logs with service "web"\./);
+    expect((await look([web, { ...web, id: "svc_10", name: "nightly", type: "cron", urls: [], last_run }])).next_step).toMatch(/^nightly: The last scheduled run failed: exit code 3\..*Call logs with service "nightly"\./);
+    // Long ago, or a run that went well: nothing to do.
+    expect((await look([{ ...web, last_restart: { ...last_restart, count_24h: 0 } }, { ...web, id: "svc_10", name: "nightly", type: "cron", urls: [], last_run: { ...last_run, status: "succeeded", message: null } }])).next_step).toBeUndefined();
+  });
+
+  it("deployment_status: nothing answers on the port from outside: the fix, and the way on for an app with a slow start", async () => {
+    const hint = { code: "start.refused", message: "The app has not answered yet on port 3000.", fix: ["Listen on 0.0.0.0.", "Set the port."] };
+    const { c, ready } = connect(fakeApi(routes({ "GET /v1/deployments/dep_7": () => json({ data: { id: "dep_7", status: "starting", hint } }) })), TOKEN);
+    await ready;
+    expect((await call(c, "deployment_status", { deployment_id: "dep_7" })).body.next_step).toMatch(/^Listen on 0\.0\.0\.0\. Then deploy again.*Only if the app does long work at its start.*wait_seconds 50/);
+  });
+
   it("login: the first call gives the link, the next one waits for the approval and signs in", async () => {
     let polls = 0;
     const api = fakeApi(routes({
@@ -183,6 +229,31 @@ describe("local MCP", () => {
     const nincs = await call(c, "deploy", { redeploy: true, environment: "pr-99" });
     expect(nincs.body.error.code).toBe("environment.not_found");
     await c.close();
+  });
+
+  it("connect_git: an empty project gets the service, the database and the migration in one call; deploy sets a missing migration (case study F-01)", async () => {
+    const SIGNS = { database: { from: "pg in package.json" }, migration: { command: "node m.js", from: "the db:migrate script in package.json", sure: true }, migrates_at_start: null, sql_folder: null, health: null };
+    const empty = fakeApi(routes({ "GET /v1/projects/prj_9": () => json({ data: { ...overview, services: [] } }),
+      "POST /v1/projects/prj_9/repository": () => json({ data: { repository: "acme/shop", branch: "main", builds: [{ build_id: "bld_1", service_id: "svc_1", deployment_id: "dep_1" }], database_id: "db_1", database_url: true, predeploy: "node m.js", detected: SIGNS, config: null } }, 202) }));
+    const e = connect(empty, TOKEN); await e.ready;
+    const r = await call(e.c, "connect_git", { project: "my-app", repo: "acme/shop" });
+    expect(empty.of("POST", "/v1/projects/prj_9/repository")[0]!.body).toEqual({ repository: "acme/shop" });
+    expect(r.body).toMatchObject({ deployment_id: "dep_1", set_up: [expect.stringContaining("A Postgres database is created"), expect.stringContaining("`node m.js` runs")], next_step: expect.stringMatching(/^The first build runs: call deployment_status/) });
+
+    const seen = { detected: SIGNS, config_file: false, database_url: true, predeploy: null };
+    const api = fakeApi(routes({ "PUT /v1/services/svc_9/source": () => json({ data: { provider: "github", repo: "acme/shop", branch: "main", ...seen } }), "GET /v1/services/svc_9/detect": () => json({ data: seen }),
+      "PATCH /v1/services/svc_9": () => json({ data: {}, requires: "redeploy" }), "GET /v1/deployments/dep_2": () => json({ data: { id: "dep_2", status: "live", build_id: "bld_2", service_id: "svc_9", live_at: new Date().toISOString() } }),
+      "GET /v1/services/svc_9": () => json({ data: { id: "svc_9", urls: ["https://my-app.figala.app"], live_deployment_id: "dep_2" } }), "GET /": () => new Response("x", { status: 500 }),
+      "POST /v1/services/svc_9/deployments": () => json({ data: { id: "dep_4", status: "queued" } }, 202) }));
+    const { c, ready } = connect(api, TOKEN); await ready;
+    const fix = 'call deploy with redeploy true and predeploy "node m.js"';
+    expect((await call(c, "connect_git", { project: "my-app", repo: "acme/shop" })).body).toMatchObject({ missing: [expect.stringContaining(fix)], next_step: expect.stringContaining(fix) });
+    // The live app answers 500, and the platform knows why the tables are missing: the call that makes them.
+    expect((await call(c, "deployment_status", { deployment_id: "dep_2" })).body).toMatchObject({ first_answer: { status: 500 }, next_step: expect.stringContaining(fix) });
+    const d = await call(c, "deploy", { project: "my-app", redeploy: true, predeploy: "node m.js" });
+    expect(api.of("PATCH", "/v1/services/svc_9")[0]!.body).toEqual({ predeploy_cmd: "node m.js" });
+    expect(d.body).toMatchObject({ deployment_id: "dep_4", predeploy: "node m.js" });
+    expect((await call(c, "deploy", { folder: ".", predeploy: "node m.js" })).body.error).toMatchObject({ code: "deploy.predeploy_source", next_step: expect.stringContaining('predeploy = "node m.js"') });
   });
 
   /** The API as a signed-out agent sees it: the app of the sandbox, whose state the test moves. */
