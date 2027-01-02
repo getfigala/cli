@@ -8,11 +8,13 @@
 // - Without a figala.toml the first deployment of a folder gets what its code asks for: a Postgres database and the migration as
 //   the pre-deploy command (signs.ts). Until 0.4.4 such an app went live without a table, and its first page answered 500.
 // - A service with `image` in figala.toml runs that ready image: nothing is uploaded or built.
-// - Not signed in: a deployment before sign-in (sandbox, 03. fejezet 3.16) for one hour. figala.toml applies here too, within
-//   the limits (one service, one Postgres, variables); what is left out comes back in config.warnings. Only the person who
-//   claims it can see the app: the result carries claim_url for the user, asked for when the app is live (the link works for
-//   15 minutes). A second `figala deploy` in the folder reuses the app and the link; after the claim it asks for sign-in and
-//   then goes to the claimed project (sandbox.ts).
+// - Not signed in: a deployment before sign-in (sandbox, 03. fejezet 3.16) for a few hours; the server says until when.
+//   figala.toml applies here too, within the limits (one service, one Postgres, variables); what is left out comes back in
+//   config.warnings. Only the person who claims it can see the app: the result carries claim_url for the user, and stderr has it
+//   as soon as the build starts, so a command that is cut off leaves it behind. A second `figala deploy` in the folder reuses the
+//   app and the link; after the claim it asks for sign-in and then goes to the claimed project (sandbox.ts).
+// - A sign-in that was started here: an approval that came meanwhile is taken over (context.ts), and while it still waits, no app
+//   is made outside the account.
 // - On failure the result carries the platform's explanation (cause, evidence, fix) and exits with 1.
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
@@ -24,8 +26,9 @@ import { suggestProjectName } from "../detect.ts";
 import { notSet, publicNames, setHint } from "../env-files.ts";
 import { firstAnswer } from "../first-answer.ts";
 import { agentName, CliError, EXIT } from "../output.ts";
+import { waitingError } from "../login.ts";
 import { checkFolder, packFolder } from "../pack.ts";
-import { claimedError, claimPart, clock, sandboxState } from "../sandbox.ts";
+import { claimedError, claimedMeanwhile, claimedSince, claimPart, clock, sandboxState } from "../sandbox.ts";
 import { folderSigns, setupToml } from "../signs.ts";
 
 export interface DeployFlags { dir?: string | undefined; project?: string | undefined; service?: string | undefined; plan?: string | undefined; env?: string | undefined; wait: boolean; timeoutSec: number }
@@ -108,9 +111,9 @@ function siblings(dir: string, o: Overview, svc: { id: string; environment_id?: 
 }
 
 /** Runs the service: the ready image of figala.toml (deployed by the config, or again on request), or the uploaded folder. */
-async function run(ctx: Ctx, api: Api, dir: string, projectId: string, svc: { id: string; name: string; environment_id?: string }, config: Applied | null, sandbox = false, others: string[] = []): Promise<Run> {
+async function run(ctx: Ctx, api: Api, dir: string, projectId: string, svc: { id: string; name: string; environment_id?: string }, config: Applied | null, sandbox = false, others: string[] = [], packed?: Packed | null): Promise<Run> {
   const image = config ? tomlImage(dir, svc.name, sandbox) : null;
-  if (!image) return uploadAndBuild(ctx, api, dir, svc.id, [`/v1/services/${svc.id}/variables`, ...(svc.environment_id ? [`/v1/environments/${svc.environment_id}/variables`] : []), ...(sandbox ? [] : [`/v1/projects/${projectId}/variables`])], others);
+  if (!image) return uploadAndBuild(ctx, api, packed ?? await packFolder(dir), dir, svc.id, [`/v1/services/${svc.id}/variables`, ...(svc.environment_id ? [`/v1/environments/${svc.environment_id}/variables`] : []), ...(sandbox ? [] : [`/v1/projects/${projectId}/variables`])], others);
   const err = config!.image_errors.find((e) => e.service_id === svc.id);
   if (err) throw new CliError(err.message, EXIT.error, { code: err.code, service: svc.name, image });
   ctx.out.info(`${svc.name} runs the image ${image}: no build, the folder is not uploaded`);
@@ -119,8 +122,9 @@ async function run(ctx: Ctx, api: Api, dir: string, projectId: string, svc: { id
   return { build_id: null, deployment_id: id, cold: null };
 }
 
-async function uploadAndBuild(ctx: Ctx, api: Api, dir: string, serviceId: string, scopes: string[], others: string[] = []): Promise<Run> {
-  const packed = await packFolder(dir);
+type Packed = Awaited<ReturnType<typeof packFolder>>;
+
+async function uploadAndBuild(ctx: Ctx, api: Api, packed: Packed, dir: string, serviceId: string, scopes: string[], others: string[] = []): Promise<Run> {
   try {
     if (packed.skipped.env.length) ctx.out.info(`left out (secrets stay on this machine): ${packed.skipped.env.join(", ")}`);
     const missing = await notSet(api, publicNames(dir, packed.skipped.env), scopes);
@@ -158,7 +162,14 @@ export async function finish(ctx: Ctx, api: Api, { setup, ...r }: Pick<Run, "bui
       [`Deployment ${r.deployment_id} queued.`, ...(claim?.text ?? [])].join("\n"));
     return EXIT.ok;
   }
-  const d = await waitDeployment(ctx, api, r.deployment_id, flags.timeoutSec);
+  // The build takes minutes, and an agent's command may be cut off before the end: the link is on the screen from the start.
+  const early = sandbox ? await claimPart(ctx, api, sandbox) : null;
+  if (early?.data.claim_url) ctx.out.info(`${ctx.interactive ? "to keep the app" : "for the user, to keep the app"}: open ${early.data.claim_url as string} and sign in, now or when it is live`);
+  const d = await waitDeployment(ctx, api, r.deployment_id, flags.timeoutSec).catch(async (e) => {
+    // The token stops working when the user claims the app; the build goes on in their account.
+    if (sandbox && e instanceof CliError && e.data?.status === 401 && await claimedSince(ctx, api, sandbox.id)) throw claimedMeanwhile({ ...r, ...extra });
+    throw e;
+  });
   if (d.status === "live") {
     const unset = r.variables_not_set?.length ? `The page was built without ${r.variables_not_set.join(", ")}. ${setHint(r.variables_not_set, !sandbox, (extra.service as { name?: string } | undefined)?.name)}, then deploy again.` : null;
     // Before sign-in the address alone is a dead end: nobody can open it, and the app is deleted. The last line is what the user does.
@@ -198,15 +209,20 @@ async function deployAsSandbox(ctx: Ctx, dir: string, flags: Omit<DeployFlags, "
   await sandboxState(ctx);
   if (ctx.link?.claimed) throw claimedError();
   if (ctx.link && (ctx.link.api ?? ctx.apiBase) === ctx.apiBase) throw needLogin("this folder belongs to a project in a Figala account; deploying to it needs sign-in");
+  let packed: Packed | null = null;
   let s = ctx.sandbox && new Date(ctx.sandbox.expires_at).getTime() > Date.now() + 60_000 ? ctx.sandbox : null;
   const first = !s;
   let api = s ? ctx.sandboxApi() : null;
   if (!s || !api) {
+    if (ctx.waiting) throw waitingError(ctx.waiting);
+    // Packed before the app is made: a folder over the limit must not leave an empty one behind.
+    if (!tomlImage(dir, "web", true)) packed = await packFolder(dir);
     const anon = new Api({ base: ctx.apiBase, auth: { kind: "none" }, userAgent: ctx.userAgent, fetch: ctx.fetch });
     let created;
     try {
       created = (await anon.request<any>("POST", "/v1/sandbox/deployments", { body: { client_id: agentName(ctx.env) ?? "figala-cli", cli_version: ctx.version } })).data;
     } catch (e) {
+      if (packed) rmSync(packed.dir, { recursive: true, force: true });
       // The per-address limit or no capacity: signing in removes the limit.
       if (e instanceof CliError && (e.data?.status === 429 || e.data?.status === 503)) throw new CliError(e.message, EXIT.login, e.data);
       throw e;
@@ -221,7 +237,7 @@ async function deployAsSandbox(ctx: Ctx, dir: string, flags: Omit<DeployFlags, "
   // figala.toml applies here too (database, variables, Dockerfile, health): the sandbox token may write its own project.
   const config = await applyToml(ctx, api, dir, s.project_id) ?? (first ? await applySigns(ctx, api, dir, s.project_id, client) : null);
   const svc = config ? pickService(await overview(api, s.project_id), flags.service, s.service_id) : { id: s.service_id, name: "web", environment_id: s.environment_id };
-  const r = await run(ctx, api, dir, s.project_id, svc, config, true);
+  const r = await run(ctx, api, dir, s.project_id, svc, config, true, [], packed);
   return { api, r, extra: { service: { id: svc.id, name: svc.name }, url: s.url, ...configOut(config), sandbox: { id: s.id, expires_at: s.expires_at, claimed: false } } };
 }
 

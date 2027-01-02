@@ -5,7 +5,7 @@ links projects. It works the same for people and for AI agents: an agent gets JS
 code that says what to do next.
 
 ```bash
-npx figala@latest deploy          # works without an account: the app runs for one hour, only its claimer can see it
+npx figala@latest deploy          # works without an account: the app waits five hours, only its claimer can see it
 npx figala@latest claim           # a link for the user to keep the app
 npx figala@latest login           # sign in (device code); for an agent it prints the link and exits with 3
 ```
@@ -89,7 +89,7 @@ commands. Documents, reports and the launch invitation go out only with `--yes`.
 
 The system keychain (macOS Keychain, Windows Credential Manager, Secret Service on Linux). Without one, a file readable
 only by the user: `~/.config/figala/credentials.json` (mode 0600). The token of a deployment made before sign-in lives in
-`.figala/sandbox.json` in the project folder for one hour; `.figala/` has its own `.gitignore`.
+`.figala/sandbox.json` in the project folder until it expires; `.figala/` has its own `.gitignore`.
 
 ## License
 

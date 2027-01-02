@@ -4,7 +4,7 @@
 // their personal organization; the CLI gets no token from this. After the claim the user signs in the CLI with
 // `figala login` and later deploys go to the same project (the link is kept in .figala/project.json).
 //
-//   figala claim            a new link (15 minutes; a new one invalidates the previous)
+//   figala claim            a new link (it lives as long as the app; a new one invalidates the previous)
 //   figala claim --status   the state only (active, claimed, expired, …)
 //   figala claim --wait     a new link, then waits until the user claimed it (or the link expired)
 import { Api } from "../api.ts";

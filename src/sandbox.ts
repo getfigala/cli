@@ -17,7 +17,7 @@ export function linkClaimed(ctx: Ctx, projectId: string | null) {
 }
 
 /**
- * What became of the folder's app deployed before sign-in. The server knows it even after the claim and after the hour, so it
+ * What became of the folder's app deployed before sign-in. The server knows it even after the claim and after the end, so it
  * is asked every time: the expiry stored here says nothing about an app that was claimed meanwhile.
  */
 export async function sandboxState(ctx: Ctx): Promise<"none" | "active" | "claimed" | "gone"> {
@@ -31,10 +31,23 @@ export async function sandboxState(ctx: Ctx): Promise<"none" | "active" | "claim
   return "gone";
 }
 
+/** Was the app claimed since this command started? Asked with the app's own token, which answers that much after the claim. */
+export async function claimedSince(ctx: Ctx, api: Api, id: string): Promise<boolean> {
+  const st = (await api.request<{ status?: string }>("GET", `/v1/sandbox/deployments/${id}`, { allow: [401, 404] }).catch(() => null))?.data?.status;
+  if (st !== "claimed") return false;
+  const s = readSandbox(ctx.root);
+  if (s?.id === id) linkClaimed(ctx, s.project_id);
+  return true;
+}
+
 export const claimedError = () => new CliError("the user has claimed this folder's app: it is a project in their account now, and changing it needs sign-in", EXIT.login,
   { code: "sandbox.claimed", next_step: "Run `figala login`, give the user the link it prints, then `figala login --continue`. After that `figala deploy` updates the same project." });
 
-export const expiredError = () => new CliError("nobody claimed the app within the hour, so it was deleted", EXIT.error,
+/** Claimed while the command was still waiting for the build: nothing is lost, only this token sees the app no more. */
+export const claimedMeanwhile = (data: Record<string, unknown>) => new CliError("the user has claimed the app while it was being built: it is in their account now, and the build goes on there", EXIT.login,
+  { code: "sandbox.claimed", ...data, next_step: "Tell the user that the app finishes in their account; they see it in the dashboard. To follow it from here, run `figala login`, give the user the link, then `figala login --continue` and `figala status`." });
+
+export const expiredError = () => new CliError("nobody claimed the app in time, so it was deleted", EXIT.error,
   { code: "sandbox.expired", next_step: "Run `figala deploy` again and give the user the new claim_url at once; or run `figala login` first, then the app goes straight into their account." });
 
 /** For the commands that read the app before sign-in: stops with the reason when it was claimed or deleted meanwhile. */
@@ -66,18 +79,19 @@ export async function claimLink(ctx: Ctx, api: Api, id: string): Promise<Sandbox
   try { return claimOf(await newClaim(ctx, api, id)); } catch { return null; }
 }
 
-/** "17:32 UTC (in 42 minutes)" */
+/** "17:32 UTC (in 4 hours 42 minutes)" */
 export function clock(iso: string | undefined): string | null {
   const t = Date.parse(iso ?? "");
   if (Number.isNaN(t)) return null;
-  const min = Math.max(0, Math.floor((t - Date.now()) / 60_000));
-  return `${new Date(t).toISOString().slice(11, 16)} UTC (in ${min} minute${min === 1 ? "" : "s"})`;
+  const min = Math.max(0, Math.floor((t - Date.now()) / 60_000)), h = Math.floor(min / 60), m = min % 60;
+  const left = [...(h ? [`${h} hour${h === 1 ? "" : "s"}`] : []), ...(m || !h ? [`${m} minute${m === 1 ? "" : "s"}`] : [])].join(" ");
+  return `${new Date(t).toISOString().slice(11, 16)} UTC (in ${left})`;
 }
 
 /** What the result of a deploy before sign-in adds: the claim link, the time the app is deleted, and what the user does. */
 export async function claimPart(ctx: Ctx, api: Api, sb: { id: string; expires_at?: string }): Promise<{ data: Record<string, unknown>; text: string[]; say: string }> {
   const c = await claimLink(ctx, api, sb.id);
-  const at = clock(sb.expires_at), deleted = at ? `at ${at}` : "one hour after the first deploy";
+  const at = clock(sb.expires_at), deleted = at ? `at ${at}` : "a few hours after the first deploy";
   const say = c ? `Give the user claim_url and tell them: open it and sign in to keep the app. Until then nobody can open the app, and it is deleted ${deleted}. The link works until ${clock(c.expires_at)}.`
     : `Nobody can open the app until the user claims it, and it is deleted ${deleted}.`;
   return {

@@ -6,7 +6,7 @@
 //   Linux). Where there is none (headless Linux, containers), to credentials.json with mode 0600 and a warning, as gh does.
 //   FIGALA_TOKEN overrides everything and is never stored.
 // - Project level (the folder with figala.toml, .figala/ or .git): .figala/project.json (the linked project) and
-//   .figala/sandbox.json (a deployment made before sign-in: its token lives one hour). .figala/ gets its own .gitignore.
+//   .figala/sandbox.json (a deployment made before sign-in: its token lives a few hours). .figala/ gets its own .gitignore.
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";

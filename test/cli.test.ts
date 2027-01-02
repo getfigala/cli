@@ -1,5 +1,6 @@
 // The CLI against a fake API (a fetch function with routes): exit codes, JSON output, the sandbox path, the signed-in
 // path with project creation, a failed deployment with its explanation, the device login for agents, logs, packing.
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -58,12 +59,15 @@ describe("deploy before sign-in (sandbox)", () => {
     const r = await run(["deploy", "--json"], api);
     expect(r.code).toBe(0);
     expect(r.out).toMatchObject({ status: "live", url: "https://quiet-fox-1234.figala.app", deployment_id: "dep_1", sandbox: { id: "sbx_1", claimed: false } });
-    // The claim link is asked for when the app is live, so the user gets its full 15 minutes.
+    // The claim link is there from the start of the build (stderr): a command that is cut off leaves it behind.
     expect(r.out).toMatchObject({ claim_url: "https://figala.dev/atvetel?code=CODE-1", claim_expires_at: expect.any(String) });
     expect(Date.parse(r.out.claim_expires_at) - Date.now()).toBeGreaterThan(890_000);
     expect(r.out.next_step).toMatch(/^Give the user claim_url .*sign in to keep the app.*deleted at \d\d:\d\d UTC \(in \d+ minutes\)\..*figala claim/);
     const order = api.calls.map((c) => `${c.method} ${c.path}`);
-    expect(order.indexOf("POST /v1/sandbox/deployments/sbx_1/claim")).toBeGreaterThan(order.lastIndexOf("GET /v1/deployments/dep_1"));
+    expect(order.indexOf("POST /v1/sandbox/deployments/sbx_1/claim")).toBeLessThan(order.indexOf("GET /v1/deployments/dep_1"));
+    expect(api.of("POST", "/v1/sandbox/deployments/sbx_1/claim")).toHaveLength(1);
+    expect(r.stderr).toContain("for the user, to keep the app: open https://figala.dev/atvetel?code=CODE-1 and sign in, now or when it is live");
+    expect(r.stderr.indexOf("CODE-1")).toBeLessThan(r.stderr.indexOf("deployment dep_1: live"));
     const create = api.of("POST", "/v1/sandbox/deployments")[0]!;
     expect(create.auth).toBeNull();
     expect(create.body).toMatchObject({ client_id: "figala-cli", cli_version: VERSION });
@@ -259,6 +263,26 @@ describe("deploy before sign-in (sandbox)", () => {
     expect(none.lines.at(-1)).toBe("To keep it, run: figala claim");
   });
 
+  it("claimed while it is being built: it says so and asks for sign-in, instead of a token error", async () => {
+    let polls = 0;
+    const gone = () => json({ error: { code: "auth.invalid_token", message: "The sandbox token is invalid, expired, or revoked because the deployment was claimed." } }, 401);
+    const r = await run(["deploy", "--json"], fakeApi({ ...sandboxRoutes(),
+      "GET /v1/deployments/dep_1": () => (polls++ ? gone() : json({ data: { id: "dep_1", status: "building" } })),
+      "GET /v1/sandbox/deployments/sbx_1": () => json({ data: { id: "sbx_1", status: polls > 1 ? "claimed" : "active" } }) }));
+    expect(r.code).toBe(3);
+    expect(r.out.error).toMatchObject({ code: "sandbox.claimed", deployment_id: "dep_1", url: "https://quiet-fox-1234.figala.app", message: expect.stringMatching(/in their account now, and the build goes on/), next_step: expect.stringMatching(/figala login/) });
+    expect(JSON.parse(readFileSync(join(dir, ".figala", "project.json"), "utf8"))).toMatchObject({ project_id: "prj_1", claimed: true });
+  });
+
+  it("a folder over the upload limit leaves no empty app behind", async () => {
+    const api = fakeApi(sandboxRoutes());
+    writeFileSync(join(dir, "big.bin"), randomBytes(101 * 1024 * 1024));
+    const r = await run(["deploy", "--json"], api);
+    expect(r.code).toBe(2);
+    expect(r.out.error.message).toMatch(/more than 100 MB/);
+    expect(api.of("POST", "/v1/sandbox/deployments")).toHaveLength(0);
+  }, 30_000);
+
   it("--no-wait gives the claim link too", async () => {
     const r = await run(["deploy", "--no-wait", "--json"], fakeApi(sandboxRoutes()));
     expect(r.out).toMatchObject({ status: "queued", claim_url: "https://figala.dev/atvetel?code=CODE-1", claim_expires_at: expect.any(String) });
@@ -338,7 +362,7 @@ describe("deploy before sign-in (sandbox)", () => {
     expect(r.out).toMatchObject({ status: "claimed", project_id: "prj_1" });
   });
 
-  it("nobody claimed it within the hour: claim says that it was deleted and to deploy again, not to sign in", async () => {
+  it("nobody claimed it in time: claim says that it was deleted and to deploy again, not to sign in", async () => {
     let status = "active";
     const api = fakeApi({ ...sandboxRoutes(),
       "GET /v1/sandbox/deployments/sbx_1": () => json({ data: { id: "sbx_1", status } }),
@@ -377,7 +401,7 @@ describe("deploy after the claim: the same project, never a second one", () => {
     return { st, api, link: () => JSON.parse(readFileSync(join(dir, ".figala", "project.json"), "utf8")) as Record<string, unknown> };
   };
 
-  it("claim, sign in, deploy: it goes to the claimed project, also under another name in figala.toml and after the hour", async () => {
+  it("claim, sign in, deploy: it goes to the claimed project, also under another name in figala.toml and after the time was up", async () => {
     for (const change of [() => {}, () => writeFileSync(join(dir, "figala.toml"), 'project = "my-shop"\n'), () => {
       const file = join(dir, ".figala", "sandbox.json");
       writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), expires_at: new Date(Date.now() - 3600_000).toISOString() }));
@@ -781,6 +805,99 @@ describe("login", () => {
     expect((await run(["login", "--json"], api)).out).toMatchObject({ status: "signed_in", user: { email: "dev@example.com" } });
     expect(api.of("POST", "/api/auth/device/code")).toHaveLength(1);
     expect(existsSync(join(cfg, "device.json"))).toBe(false);
+  });
+
+  describe("a deploy while a sign-in waits (30 December: the user approved it, and the agent's deploy went outside the account)", () => {
+    /** The sign-in answers `polls`; the rest is the account's own project and the app before sign-in. */
+    const world = (polls: string[]) => {
+      const auth = oauth(polls), made = { n: 0 };
+      const project = { id: "prj_9", slug: "my-app", name: "my-app", plan: "free", url: "https://my-app.figala.app", status: "active" };
+      const own = fakeApi({ ...sandboxRoutes(),
+        "GET /v1/projects": () => json({ data: made.n ? [project] : [], next_cursor: null }),
+        "POST /v1/projects": () => { made.n++; return json({ data: project }, 201); },
+        "GET /v1/projects/prj_9": () => json({ data: { ...project, environments: [], services: [{ id: "svc_1", name: "web", type: "web", primary: true, urls: [project.url], environment_id: "env_9", live_deployment_id: null, last_deployment: null }] } }) });
+      const f = (async (i: any, init: any) => { const u = new URL(String(i)); return /^\/(api\/auth|v1\/(cli|me)$)/.test(u.pathname) ? auth.f(i, init) : own.f(i, init); }) as typeof fetch;
+      return { api: { ...own, f } as ReturnType<typeof fakeApi>, auth, sandboxes: () => own.of("POST", "/v1/sandbox/deployments").length, own };
+    };
+
+    it("approved: the deploy takes it over and goes into the account; no throwaway app", async () => {
+      const w = world(["ok"]);
+      expect((await run(["login", "--json"], w.api)).code).toBe(3);
+      const r = await run(["deploy", "--json"], w.api);
+      expect(r.code, r.stderr).toBe(0);
+      expect(r.out).toMatchObject({ status: "live", project: { id: "prj_9" } });
+      expect(r.out.claim_url).toBeUndefined();
+      expect(r.stderr).toContain("the sign-in was approved: signed in as dev@example.com, organization dev");
+      expect(r.stdout + r.stderr).not.toMatch(/at-secret|rt-secret|dev-secret/);
+      expect(w.sandboxes()).toBe(0);
+      expect(w.own.of("POST", "/v1/projects")[0]).toMatchObject({ auth: "Bearer at-secret", org: "org_1" });
+      expect(existsSync(join(cfg, "device.json"))).toBe(false);
+      // `login --continue` after that has nothing to wait for, and says so as a success.
+      const c = await run(["login", "--continue", "--json"], w.api);
+      expect([c.code, c.out.status, c.out.user.email]).toEqual([0, "signed_in", "dev@example.com"]);
+    });
+
+    it("not approved yet: nothing is deployed, and the answer has the link and the way without an account", async () => {
+      const w = world(["authorization_pending"]);
+      await run(["login", "--json"], w.api);
+      const r = await run(["deploy", "--json"], w.api);
+      expect(r.code).toBe(3);
+      expect(r.out.error).toMatchObject({ code: "login.pending", user_code: "WXYZ-BCDF", verification_uri_complete: "https://figala.dev/device?user_code=WXYZ-BCDF",
+        message: expect.stringMatching(/^nothing was deployed: a sign-in is open/), next_step: expect.stringMatching(/approve; then run `figala deploy` again\. To deploy without an account instead: `figala logout`, then `figala deploy`\./) });
+      expect(w.sandboxes()).toBe(0);
+      await run(["logout"], w.api);
+      expect((await run(["deploy", "--json"], w.api)).out).toMatchObject({ status: "live", claim_url: expect.any(String) });
+      expect(w.sandboxes()).toBe(1);
+    });
+
+    it("another process asked just before: it asks once more after the interval", async () => {
+      const w = world(["slow_down", "ok"]), slept: number[] = [];
+      await run(["login", "--json"], w.api);
+      const r = await run(["deploy", "--json"], w.api, {}, { sleep: async (ms: number) => { slept.push(ms); } });
+      expect([r.code, r.out.project.id, slept[0]]).toEqual([0, "prj_9", 6000]);
+    });
+
+    it("the platform did not answer: it does not say that the user has not approved", async () => {
+      const w = world(["502"]);
+      await run(["login", "--json"], w.api);
+      const r = await run(["deploy", "--json"], w.api);
+      expect(r.out.error).toMatchObject({ code: "login.unreachable", next_step: expect.stringMatching(/already approved, nothing is lost: run `figala deploy` again/) });
+      expect(JSON.stringify(r.out)).not.toMatch(/not approved/i);
+    });
+
+    it("denied or expired: the app goes online without an account, as before", async () => {
+      for (const p of ["access_denied", "expired_token"]) {
+        rmSync(join(dir, ".figala"), { recursive: true, force: true });
+        const w = world([p]);
+        await run(["login", "--json"], w.api);
+        expect((await run(["deploy", "--json"], w.api)).out, p).toMatchObject({ status: "live", sandbox: { id: "sbx_1" } });
+        expect(existsSync(join(cfg, "device.json"))).toBe(false);
+      }
+    });
+
+    it("an app that was deployed before is updated while the sign-in waits", async () => {
+      const w = world(["authorization_pending"]);
+      await run(["deploy", "--json"], w.api);
+      await run(["login", "--json"], w.api);
+      expect((await run(["deploy", "--json"], w.api)).out).toMatchObject({ status: "live", sandbox: { id: "sbx_1" } });
+      expect(w.sandboxes()).toBe(1);
+    });
+
+    it("whoami takes the approval over too", async () => {
+      const w = world(["ok"]);
+      await run(["login", "--json"], w.api);
+      expect((await run(["whoami", "--json"], w.api)).out).toMatchObject({ user: { email: "dev@example.com" } });
+    });
+  });
+
+  it("login --continue: a deploy took the approval over while it waited, so it ends as signed in", async () => {
+    const api = oauth(["authorization_pending", "invalid_grant"]);
+    await run(["login", "--json"], api);
+    const c = await run(["login", "--continue", "--json"], api, {}, { sleep: async () => {
+      rmSync(join(cfg, "device.json"), { force: true });
+      writeFileSync(join(cfg, "credentials.json"), JSON.stringify({ [new URL(API).host]: { type: "oauth", access_token: "at-secret", expires_at: Date.now() + 3600_000, client_id: "figala-cli", resource: API, token_endpoint: `${API}/api/auth/oauth2/token` } }));
+    } });
+    expect([c.code, c.out.status]).toEqual([0, "signed_in"]);
   });
 
   it("a new link when the waiting one was denied, is close to its end, or belongs to another API address", async () => {

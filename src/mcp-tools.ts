@@ -6,7 +6,7 @@ import { bovitmenyJegyzek, bovitmenyTelepites, WpHiba, wpEllenoriz, wpParancs, t
 import { type ReadFile, agencyHandlers } from "./agency-tools.ts";
 import { Api, apiError } from "./api.ts";
 import { type Connect, connectInfo, dnsFields, withHosts } from "./dns-help.ts";
-import { type Ctx, currentProject, defaultPlan, listProjects, overview, pickEnvironment, pickService, serviceUrl, signedIn, stopped, trouble } from "./context.ts";
+import { type Ctx, currentProject, defaultPlan, held, listProjects, overview, pickEnvironment, pickService, serviceUrl, signedIn, stopped, trouble } from "./context.ts";
 import { fileLink, listBuckets, pickBucket, readFolder, typeOf } from "./commands/buckets.ts";
 import { sinceToIso } from "./commands/logs.ts";
 import { eventGroup, listTransfers, orgId, pickChannel, readNotifications, type Members } from "./commands/manage.ts";
@@ -42,7 +42,7 @@ export async function anyApi(ctx: Ctx): Promise<Api> {
   throw needSignIn();
 }
 export const needSignIn = () => new CliError("not signed in", EXIT.login, { code: "auth.required",
-  next_step: "Call the login tool and give the user its link; or deploy a folder, which works before sign-in." });
+  next_step: "Call the login tool and give the user its link. If the user has no Figala account yet, deploy works for a folder before sign-in, and they claim the app with a link." });
 
 async function target(ctx: Ctx, a: A) {
   const api0 = await anyApi(ctx);
@@ -176,7 +176,7 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
         if (!s && ctx.link?.claimed) return { signed_in: false, sandbox: { status: "claimed", project_id: ctx.link.project_id }, next_step: signInStep("sandbox.claimed", true) };
         const c = s && ctx.sandboxApi() ? await claimPart(ctx, ctx.sandboxApi()!, s) : null;
         return { signed_in: false, sandbox: s ? { id: s.id, url: s.url, expires_at: s.expires_at, ...c?.data } : null,
-          next_step: c ? c.say : ctx.link ? signInStep("auth.required", true) : "Call login and give the user its link; a folder can also be deployed before sign-in (deploy)." };
+          next_step: c ? c.say : ctx.link ? signInStep("auth.required", true) : "Call login and give the user its link. If the user has no Figala account yet, a folder can be deployed before sign-in (deploy) and claimed with a link." };
       }
       const me = (await api.request<A>("GET", "/v1/me")).data;
       const inc = (a?.include ?? []) as string[];
@@ -186,9 +186,9 @@ export function toolHandlers(mk: () => Ctx, o: ToolSide): Record<string, Handler
     }),
     list_projects: h(async (ctx) => ({ projects: await listProjects(await signedIn(ctx)) })),
     project_status: h(async (ctx, a) => {
-      const { api, project, o } = await target(ctx, a), stop = stopped(o), bad = o.services.find((s) => s.hint), ill = o.services.find((s) => trouble(s)), what = ill && trouble(ill)!;
+      const { api, project, o } = await target(ctx, a), stop = stopped(o), wait = held(o), bad = o.services.find((s) => s.hint), ill = o.services.find((s) => trouble(s)), what = ill && trouble(ill)!;
       // Live, and its address answers with an error: the state alone would hide it.
-      const all = stop ? { stopped: stop.reason, next_step: stop.say } : bad ? { next_step: `${bad.name}: ${await hintStep(api, bad.id, bad.hint!, "mcp")}` }
+      const all = stop ? { stopped: stop.reason, next_step: stop.say } : wait ? { in_review_since: wait.since, next_step: wait.say } : bad ? { next_step: `${bad.name}: ${await hintStep(api, bad.id, bad.hint!, "mcp")}` }
         // Stopped and started again, or a scheduled run that failed: the state alone says live.
         : what ? { next_step: `${ill!.name}: ${what.what} ${what.next} Call logs with service "${ill!.name}".` } : {};
       if (a.response_format === "detailed") return { project, ...o, ...all };

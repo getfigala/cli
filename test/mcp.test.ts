@@ -85,6 +85,22 @@ describe("local MCP", () => {
     expect((await call(c, "project_status", { project: "my-app" })).body.stopped).toBeUndefined();
   });
 
+  // 2026-12-31: a new app was held back before it became public; its state said live, and nothing told its user that visitors could not open it.
+  it("project_status: an app held back before it became public says so, why, and what helps", async () => {
+    const review = { since: "2026-12-31T16:55:22.000Z", decided_at: null, page_answered: true, reasons: ["a password field next to a brand name (paypal)"] };
+    for (const [r, say] of [
+      [review, /visitors cannot open it: .* found a password field next to a brand name \(paypal\)\. A person looks at it.*writes to legal@figala\.dev what the page is for/],
+      [{ ...review, page_answered: false, reasons: [] }, /its start page gave no answer for 10 minutes\..*Make the start page answer/],
+      [{ ...review, decided_at: "2027-01-02T10:00:00.000Z" }, /did not clear it\. Change the page, deploy again/]] as const) {
+      const { c, ready } = connect(fakeApi(routes({ "GET /v1/projects/prj_9": () => json({ data: { ...overview, sandbox: { id: "sbx_1", status: "review", expires_at: null, review: r } } }) })), TOKEN);
+      await ready;
+      for (const response_format of ["concise", "detailed"]) expect((await call(c, "project_status", { project: "my-app", response_format })).body).toMatchObject({ in_review_since: review.since, next_step: expect.stringMatching(say) });
+    }
+    const { c, ready } = connect(fakeApi(routes({ "GET /v1/projects/prj_9": () => json({ data: { ...overview, sandbox: { id: "sbx_1", status: "publishing", expires_at: null, review: null } } }) })), TOKEN);
+    await ready;
+    expect((await call(c, "project_status", { project: "my-app" })).body).not.toHaveProperty("in_review_since");
+  });
+
   it("live, and its address answers with an error: project_status and list_projects say it, with the call that fixes it", async () => {
     const hint = { code: "live.address", url: "https://my-app.figala.app/", status: 500, message: "The app is live, and https://my-app.figala.app/ answers 500. The app starts and fails on the first page.", fix: ["Read the runtime log.", "Second."] };
     const security = { secrets: 1, critical_vulnerabilities: 0, files: ["src/config.ts"], more_files: 0, message: "The build scan found 1 possible secret in the code.", url: "https://figala.dev/dashboard/dev/my-app/web/biztonsag" };
@@ -147,6 +163,31 @@ describe("local MCP", () => {
     expect(b.body).toMatchObject({ status: "signed_in", user: { email: "dev@example.com" } });
     expect(b.raw).not.toMatch(/at-secret|rt-secret/);
     expect((await call(c, "whoami")).body.signed_in).toBe(true);
+  });
+
+  it("deploy while the sign-in is open: nothing is deployed outside the account; once the user approved, deploy signs in by itself (01-02)", async () => {
+    let approved = false;
+    const { api } = beforeSignIn({
+      "GET /v1/projects": () => json({ data: [], next_cursor: null }),
+      "POST /v1/projects": () => json({ data: proj }, 201),
+      "GET /v1/cli": () => json({ client_id: "figala-cli", device_authorization_endpoint: `${API}/api/auth/device/code`, token_endpoint: `${API}/api/auth/oauth2/token`, resource: API, scopes: ["read"] }),
+      "POST /api/auth/device/code": () => json({ device_code: "dc-secret", user_code: "ABCD-EFGH", verification_uri: "https://figala.dev/device", verification_uri_complete: "https://figala.dev/device?user_code=ABCD-EFGH", interval: 1, expires_in: 900 }),
+      "POST /api/auth/oauth2/token": () => (approved ? json({ access_token: "at-secret", refresh_token: "rt-secret", expires_in: 3600 }) : json({ error: "authorization_pending" }, 400)),
+    });
+    const { c, ready } = connect(api, {});
+    await ready;
+    await call(c, "login");
+    const open = await call(c, "deploy", {});
+    expect(open.error).toBe(true);
+    expect(open.body.error).toMatchObject({ code: "login.pending", verification_uri_complete: "https://figala.dev/device?user_code=ABCD-EFGH", next_step: expect.stringMatching(/^Call the login tool, .*Then repeat this call\.$/) });
+    expect(api.of("POST", "/v1/sandbox/deployments")).toHaveLength(0);
+    approved = true;
+    const done = await call(c, "deploy", {});
+    expect(done.body.error).toBeUndefined();
+    expect(done.body.claim_url).toBeUndefined();
+    expect(api.of("POST", "/v1/projects")).toMatchObject([{ auth: "Bearer at-secret" }]);
+    expect(api.of("POST", "/v1/sandbox/deployments")).toHaveLength(0);
+    expect(done.raw + open.raw).not.toMatch(/at-secret|rt-secret|dc-secret/);
   });
 
   it("login with a config folder that cannot be written: no link is made, the server's env is named", async () => {
@@ -322,7 +363,7 @@ describe("local MCP", () => {
     expect(api.of("POST", "/v1/projects")).toHaveLength(0);
   });
 
-  it("nobody claimed it within the hour: the tools say so and point to a new deploy", async () => {
+  it("nobody claimed it in time: the tools say so and point to a new deploy", async () => {
     const { st, api } = beforeSignIn();
     const { c, ready } = connect(api, {});
     await ready;

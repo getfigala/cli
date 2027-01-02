@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { Api, type Auth, resolveAuth } from "./api.ts";
 import { apiBase, credentialStore, type CredentialStore, projectRoot, type ProjectLink, readLink, readSandbox, type SandboxState } from "./config.ts";
+import { takeSignIn, type Waiting } from "./login.ts";
 import { CliError, EXIT, type Out } from "./output.ts";
 import { sandboxState } from "./sandbox.ts";
 
@@ -30,8 +31,10 @@ export interface Ctx {
   readStdin(): Promise<string>;
   /** Resolves when the user stops a long-running command (Ctrl-C, SIGTERM). */
   stopped(): Promise<void>;
-  /** The API with the stored or given authentication (FIGALA_TOKEN first). */
+  /** The API with the stored or given authentication (FIGALA_TOKEN first); a sign-in that the user approved meanwhile is taken over. */
   api(): Promise<Api>;
+  /** After api(): the sign-in that was started on this computer and still waits for the user's approval. */
+  waiting: Waiting | null;
   /** The API with the sandbox token of this folder (deploy before sign-in). */
   sandboxApi(): Api | null;
   /** The options this context was made from (the MCP server makes a fresh context per tool call). */
@@ -50,14 +53,20 @@ export function makeCtx(o: CtxOptions): Ctx {
   const f = o.fetch ?? fetch;
   const ua = `figala-cli/${o.version} (${process.platform}; node ${process.versions.node})`;
   let cached: Api | null = null;
-  return {
-    options: o, env: o.env, out: o.out, interactive: o.interactive, apiBase: base, store, root, link, sandbox, orgFlag: o.orgFlag, version: o.version, userAgent: ua, fetch: f,
+  const ctx: Ctx = {
+    waiting: null, options: o, env: o.env, out: o.out, interactive: o.interactive, apiBase: base, store, root, link, sandbox, orgFlag: o.orgFlag, version: o.version, userAgent: ua, fetch: f,
     sleep: o.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms))),
     readStdin: o.readStdin ?? readStdin,
     stopped: o.stopped ?? (() => new Promise<void>((r) => { process.once("SIGINT", () => r()); process.once("SIGTERM", () => r()); })),
     async api() {
       if (cached) return cached;
-      const auth: Auth = await resolveAuth({ env: o.env, store, orgFlag: o.orgFlag, linkOrg: link?.org_id, f });
+      const resolved = () => resolveAuth({ env: o.env, store, orgFlag: o.orgFlag, linkOrg: link?.org_id, f });
+      let auth: Auth = await resolved();
+      if (auth.kind === "none") {
+        const w = await takeSignIn(ctx);
+        if (w === "signed_in") auth = await resolved();
+        else ctx.waiting = w;
+      }
       cached = await byOrgId(new Api({ base, auth, userAgent: ua, fetch: f }));
       return cached;
     },
@@ -66,6 +75,7 @@ export function makeCtx(o: CtxOptions): Ctx {
       return new Api({ base, auth: { kind: "sandbox", bearer: sandbox.token }, userAgent: ua, fetch: f });
     },
   };
+  return ctx;
 }
 
 /** `--org` and FIGALA_ORG take a slug too: the API addresses organizations by id, so a slug is looked up among the user's organizations (and an agency's clients). */
@@ -149,6 +159,8 @@ export interface Overview { id: string; slug: string; url: string; status?: stri
   last_run?: { status: string; started_at: string | null; finished_at: string; exit_code: number | null; message: string | null } | null }>;
   environments: Array<{ id: string; name: string; kind: string; protection?: string }>;
   suspended?: { reason: string; not_free: string[] | null } | null;
+  /** Deployed before sign-in and claimed, until it is public; `review`: the check before publishing held it back. */
+  sandbox?: { status: string; review?: { since: string; decided_at: string | null; page_answered: boolean; reasons: string[] } | null } | null;
   /** A plan that is ordered already: it waits for its first day, or for its first payment. */
   pending_plan?: { plan: string; starts_at: string } | null; pending_payment?: { plan: string; pay_by: string | null } | null }
 
@@ -178,6 +190,16 @@ export function stopped(o: Pick<Overview, "status" | "suspended" | "pending_plan
   if (o.suspended) return { reason: o.suspended.reason, say: `The project is stopped: ${STOPPED[o.suspended.reason] ?? "the project's page in the dashboard says why."} Its data is kept.` };
   if (o.status === "paused") return { reason: "paused", say: "The project is paused (7 days without a visitor or a deployment). `figala resume` or the next deployment starts it again; its data is kept." };
   return null;
+}
+
+/** Live, but visitors cannot open it: the check before publishing held it back, and a person decides. The state alone says live. */
+export function held(o: Pick<Overview, "sandbox">): { since: string; say: string } | null {
+  const r = o.sandbox?.review;
+  if (!r) return null;
+  const why = r.page_answered ? `the automated check of its start page found ${r.reasons.join("; ") || "a pattern that needs a closer look"}` : "its start page gave no answer for 10 minutes";
+  return { since: r.since, say: `The app runs, but visitors cannot open it: before it became public, ${why}. ${r.decided_at
+    ? "A person looked at it and did not clear it. Change the page, deploy again, and the user writes to legal@figala.dev what changed."
+    : `A person looks at it and decides; another deployment does not speed this up. ${r.page_answered ? "It helps if the user writes to legal@figala.dev what the page is for." : "Make the start page answer, then the user writes to legal@figala.dev."}`} Until then only the user's team opens it, signed in.` };
 }
 
 /**

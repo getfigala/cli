@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { COMPOSE_FILES, COMPOSE_MAX, ComposeError, type ComposeResult, composeToFigala } from "../compose.ts";
 import { readConfig, writeConfig, writeLink } from "../config.ts";
-import { type Ctx, confirm, currentProject, listProjects, locateProject, needLogin, type Overview, overview, signedIn, stopped, trouble } from "../context.ts";
+import { type Ctx, confirm, currentProject, held, listProjects, locateProject, needLogin, type Overview, overview, signedIn, stopped, trouble } from "../context.ts";
 import { detectProject, projectNameProblems, renderToml, suggestProjectName } from "../detect.ts";
 import { signNotes } from "@figala/mcp/signs";
 import { openBrowser } from "../login.ts";
@@ -153,12 +153,12 @@ export async function status(ctx: Ctx, flags: { project?: string | undefined }) 
   }
   const { project, api } = await currentProject(ctx, api0, flags.project);
   const o = await overview(api, project.id);
-  const services = o.services.map(svcView), stop = stopped(o);
+  const services = o.services.map(svcView), stop = stopped(o), wait = stop ? null : held(o);
   // Live, and its address answers with an error: the state alone would hide it.
   const bad = o.services.find((s) => s.hint), step = bad ? await hintStep(api, bad.id, bad.hint!, "cli") : null;
-  const lines = [`${o.slug}  ${project.plan}  ${o.url}`, ...(stop ? [stop.say] : []), ...o.services.map((s) =>
+  const lines = [`${o.slug}  ${project.plan}  ${o.url}`, ...(stop ? [stop.say] : wait ? [wait.say] : []), ...o.services.map((s) =>
     `  ${s.name.padEnd(16)} ${String(s.last_deployment?.status ?? "never deployed").padEnd(12)} ${s.urls[0] ?? ""}${s.last_deployment?.failure ? `\n    ${s.last_deployment.failure.code}: ${s.last_deployment.failure.message ?? ""}` : ""}${s.hint ? `\n    ${s.hint.message}${s.id === bad?.id ? `\n    ${step}` : ""}` : ""}${baj(s)}${s.security ? `\n    ${s.security.message} ${s.security.url}` : ""}`)];
-  ctx.out.result({ project: { id: o.id, slug: o.slug, plan: project.plan, status: o.status ?? project.status, url: o.url }, ...(stop ? { stopped: stop.reason, next_step: stop.say } : step ? { next_step: `${bad!.name}: ${step}` } : {}), services, environments: o.environments }, lines.join("\n"));
+  ctx.out.result({ project: { id: o.id, slug: o.slug, plan: project.plan, status: o.status ?? project.status, url: o.url }, ...(stop ? { stopped: stop.reason, next_step: stop.say } : wait ? { in_review_since: wait.since, next_step: wait.say } : step ? { next_step: `${bad!.name}: ${step}` } : {}), services, environments: o.environments }, lines.join("\n"));
   return EXIT.ok;
 }
 

@@ -263,7 +263,7 @@ export const TOOLS: ToolDef[] = [
 
 export const INSTRUCTIONS = [
   "Figala is a European app platform: these tools deploy apps with databases, domains and email, read logs and roll back.",
-  "Start with whoami (locally: if nobody is signed in, deploy still works for a folder before sign-in, or login gives the user a link).",
+  "Start with whoami. Locally, if nobody is signed in: when the user has a Figala account, call login and give them its link before you deploy; without an account, deploy works for a folder before sign-in and the user claims the app with a link.",
   "Deployments are asynchronous: deploy returns deployment_id, then call deployment_status with wait_seconds 50 until it is live or failed; on failure call explain_failure and fix the code.",
   "Results never contain secrets. Paying, changing a plan and deleting a project, service or database are not tools: the result gives the user a link to the panel, deletion is in the CLI or the panel. A new project on the Pro plan needs the user's agreement (confirm).",
   "Errors carry next_step: follow it before asking the user.",
